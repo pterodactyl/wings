@@ -264,3 +264,36 @@ func tarGzWithEmptyDir() ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+func TestFilesystem_DecompressRejectsLzip(t *testing.T) {
+	g := Goblin(t)
+	fs, rfs := NewFs()
+
+	g.Describe("LZIP", func() {
+		g.It("is refused as an unknown archive", func() {
+			data := make([]byte, 4<<20)
+			copy(data, "LZIP\x01\x16")
+			g.Assert(rfs.CreateServerFile("./big.lz", data)).IsNil()
+
+			err := fs.DecompressFile(context.Background(), "/", "big.lz")
+			g.Assert(IsErrorCode(err, ErrCodeUnknownArchive)).IsTrue()
+
+			fs.SetDiskLimit(1 << 30)
+			err = fs.SpaceAvailableForDecompression(context.Background(), "/", "big.lz")
+			g.Assert(IsErrorCode(err, ErrCodeUnknownArchive)).IsTrue()
+		})
+
+		g.It("still extracts a normal archive", func() {
+			c, err := os.ReadFile("./testdata/test.tar.gz")
+			g.Assert(err).IsNil()
+			g.Assert(rfs.CreateServerFile("./test.tar.gz", c)).IsNil()
+			g.Assert(fs.DecompressFile(context.Background(), "/", "test.tar.gz")).IsNil()
+			_, err = rfs.StatServerFile("test/outside.txt")
+			g.Assert(err).IsNil()
+		})
+
+		g.AfterEach(func() {
+			_ = fs.TruncateRootDirectory()
+		})
+	})
+}
