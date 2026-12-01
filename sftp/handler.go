@@ -144,6 +144,9 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if !h.can(PermissionFileReadContent) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	if h.denied(request.Filepath) {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
 	slot := h.openFile()
 	if slot == nil {
 		return nil, sftp.ErrSSHFxFailure
@@ -166,6 +169,9 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if h.ro {
 		return nil, sftp.ErrSSHFxOpUnsupported
+	}
+	if h.denied(request.Filepath) {
+		return nil, sftp.ErrSSHFxPermissionDenied
 	}
 	l := h.logger.WithField("source", request.Filepath)
 	// If the user doesn't have enough space left on the server it should respond with an
@@ -242,6 +248,9 @@ func setstatMode(request *sftp.Request) (os.FileMode, error) {
 func (h *Handler) Filecmd(request *sftp.Request) error {
 	if h.ro {
 		return sftp.ErrSSHFxOpUnsupported
+	}
+	if h.denied(request.Filepath) || (request.Target != "" && h.denied(request.Target)) {
+		return sftp.ErrSSHFxPermissionDenied
 	}
 	l := h.logger.WithField("source", request.Filepath)
 	if request.Target != "" {
@@ -361,7 +370,17 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
 			return nil, sftp.ErrSSHFxFailure
 		}
-		return ListerAt(entries), nil
+		visible := entries[:0:0]
+		for _, e := range entries {
+			p := filepath.Join(request.Filepath, e.Name())
+			if e.IsDir() {
+				p += "/"
+			}
+			if !h.denied(p) {
+				visible = append(visible, e)
+			}
+		}
+		return ListerAt(visible), nil
 	case "Stat":
 		st, err := h.fs.Stat(request.Filepath)
 		if err != nil {
@@ -375,6 +394,11 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
+}
+
+// denied reports whether any of the paths is on the server's file denylist.
+func (h *Handler) denied(paths ...string) bool {
+	return h.fs != nil && h.fs.IsIgnored(paths...) != nil
 }
 
 // Determines if a user has permission to perform a specific action on the SFTP server. These

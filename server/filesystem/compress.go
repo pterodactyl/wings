@@ -29,7 +29,7 @@ import (
 // and the compressed file will be placed at that location named
 // `archive-{date}.tar.gz`.
 func (fs *Filesystem) CompressFiles(dir string, paths []string) (ufs.FileInfo, error) {
-	a := &Archive{Filesystem: fs, BaseDirectory: dir, Files: paths}
+	a := &Archive{Filesystem: fs, BaseDirectory: dir, Files: paths, SkipDenylisted: true}
 	name := fmt.Sprintf("archive-%s", strings.ReplaceAll(time.Now().Format(time.RFC3339), ":", ""))
 
 	// Never write into an existing file, such as an archive created by another
