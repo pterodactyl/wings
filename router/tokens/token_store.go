@@ -4,8 +4,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/patrickmn/go-cache"
 )
+
+const tokenMinTTL = time.Minute * 60
+const tokenExpirySkew = time.Minute
 
 type TokenStore struct {
 	sync.Mutex
@@ -32,13 +36,27 @@ func getTokenStore() *TokenStore {
 
 // Checks if a token is valid or not.
 func (t *TokenStore) IsValidToken(token string) bool {
+	return t.IsValidTokenUntil(token, nil)
+}
+
+// Checks if a token is valid or not, keeping the record of its use until at
+// least the token's own expiry (plus a small skew). Tokens without an expiry
+// are kept for the default period.
+func (t *TokenStore) IsValidTokenUntil(token string, exp *jwt.Time) bool {
+	ttl := tokenMinTTL
+	if exp != nil && !exp.IsZero() {
+		if d := time.Until(exp.Time) + tokenExpirySkew; d > ttl {
+			ttl = d
+		}
+	}
+
 	t.Lock()
 	defer t.Unlock()
 
 	_, exists := t.cache.Get(token)
 
 	if !exists {
-		t.cache.Set(token, "", time.Minute*60)
+		t.cache.Set(token, "", ttl)
 	}
 
 	return !exists
