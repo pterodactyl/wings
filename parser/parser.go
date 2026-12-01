@@ -591,7 +591,8 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		return errors.WithStackIf(err)
 	}
 
-	p, err := properties.Load(b, properties.UTF8)
+	l := &properties.Loader{Encoding: properties.UTF8, DisableExpansion: true}
+	p, err := l.LoadBytes(b)
 	if err != nil {
 		return errors.Wrap(err, "parser: could not load properties file for configuration update")
 	}
