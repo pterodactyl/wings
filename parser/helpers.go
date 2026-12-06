@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -47,7 +48,41 @@ func (cfr *ConfigurationFileReplacement) getKeyValue(value string) interface{} {
 		return v
 	}
 
+	// A fractional value such as "1.5" would otherwise be written back as the
+	// string "1.5". Games that read these files expect a JSON number there
+	// (panel#5121).
+	if n, ok := bareJSONNumber(value); ok {
+		return n
+	}
+
 	return value
+}
+
+// bareJSONNumber reports whether value is a fractional or exponent JSON number
+// literal and returns it unchanged, so the formatting the egg supplied ("1.50"
+// rather than "1.5") survives into the file.
+//
+// Plain integers never reach here because strconv.Atoi already handled them, and
+// an integer it could not parse (one wider than int64) deliberately stays a
+// string: re-typing those would change the output for eggs that store large
+// identifiers as strings.
+//
+// encoding/json also accepts a quoted number and surrounding whitespace, so
+// anything it has to normalise is rejected. A value written into a JSON file must
+// itself be valid JSON.
+func bareJSONNumber(value string) (json.Number, bool) {
+	if !strings.ContainsAny(value, ".eE") {
+		return "", false
+	}
+
+	var n json.Number
+	if err := json.Unmarshal([]byte(value), &n); err != nil {
+		return "", false
+	}
+	if string(n) != value {
+		return "", false
+	}
+	return n, true
 }
 
 // Iterate over an unstructured JSON/YAML/etc. interface and set all of the required
