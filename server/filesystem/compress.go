@@ -1,11 +1,9 @@
 package filesystem
 
 import (
-	"archive/tar"
 	"context"
 	"fmt"
 	"io"
-	iofs "io/fs"
 	"math"
 	"path"
 	"path/filepath"
@@ -233,6 +231,13 @@ type extractStreamOptions struct {
 	Reader io.Reader
 	// KeepDenylist extracts files the denylist would otherwise skip.
 	KeepDenylist bool
+	// Confine fails the extraction when an entry would be written outside of
+	// Directory, rather than writing it wherever its path leads in the server.
+	Confine bool
+	// tracker is set when files must never replace what already exists. Every
+	// file is then created exclusively, and the tracker records what was
+	// created so that it can be removed again if the extraction fails.
+	tracker *extractTracker
 }
 
 func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptions) error {
@@ -262,59 +267,59 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 
 		// Write the file, counting each write against the disk limit. The file is
 		// removed if it does not fit.
-		if _, err := fs.WriteFrom(p, reader); err != nil {
-			return wrapError(err, opts.FileName)
+		if opts.tracker != nil {
+			_, err = fs.writeNewFrom(p, reader, opts.tracker)
+		} else {
+			_, err = fs.WriteFrom(p, reader)
+		}
+		if err != nil {
+			return wrapExtractError(err, opts, p)
 		}
 		return nil
 	}
 
 	// Decompress and extract archive
 	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
-		p := filepath.Join(opts.Directory, f.NameInArchive)
-		// If it is ignored, just don't do anything with the entry and skip over it.
-		if !opts.KeepDenylist {
-			if err := fs.IsIgnored(p); err != nil {
-				return nil
-			}
+		if opts.Confine && entryEscapesDestination(f.NameInArchive) {
+			return ErrEntryOutsideDestination
 		}
-		// Create directories explicitly; an empty one has no file to create it
-		// implicitly and would otherwise be dropped during extraction.
-		if f.IsDir() {
-			if err := fs.mkdirAll(p, 0o755); err != nil {
+		// Entries that are ignored, or that are not extracted, are skipped.
+		kind, p := fs.classifyEntry(opts.Directory, opts.KeepDenylist, f)
+		switch kind {
+		case entryDirectory:
+			// Create directories explicitly; an empty one has no file to create it
+			// implicitly and would otherwise be dropped during extraction.
+			if err := fs.mkdirTracked(p, opts.tracker); err != nil {
+				return wrapExtractError(err, opts, p)
+			}
+		case entrySymlink:
+			if err := fs.mkdirTracked(filepath.Dir(p), opts.tracker); err != nil {
+				return wrapExtractError(err, opts, p)
+			}
+			err := fs.Symlink(f.LinkTarget, p)
+			if err == nil {
+				opts.tracker.addFile(p)
+			} else if !errors.Is(err, ufs.ErrExist) {
 				return wrapError(err, opts.FileName)
 			}
-			return nil
-		}
-		if f.Mode()&iofs.ModeSymlink != 0 {
-			if f.LinkTarget == "" {
-				return nil
+		case entryFile:
+			r, err := f.Open()
+			if err != nil {
+				return err
 			}
-			if err := fs.mkdirAll(filepath.Dir(p), 0o755); err != nil {
+			defer r.Close()
+			if opts.tracker != nil {
+				err = fs.writeNew(p, r, f.Size(), f.Mode(), opts.tracker)
+			} else {
+				err = fs.Write(p, r, f.Size(), f.Mode())
+			}
+			if err != nil {
+				return wrapExtractError(err, opts, p)
+			}
+			// Update the file modification time to the one set in the archive.
+			if err := fs.Chtimes(p, f.ModTime(), f.ModTime()); err != nil {
 				return wrapError(err, opts.FileName)
 			}
-			if err := fs.Symlink(f.LinkTarget, p); err != nil && !errors.Is(err, ufs.ErrExist) {
-				return wrapError(err, opts.FileName)
-			}
-			return nil
-		}
-		// Hard links, devices and other special files are not extracted.
-		if !f.Mode().IsRegular() {
-			return nil
-		}
-		if h, ok := f.Header.(*tar.Header); ok && h.Typeflag == tar.TypeLink {
-			return nil
-		}
-		r, err := f.Open()
-		if err != nil {
-			return err
-		}
-		defer r.Close()
-		if err := fs.Write(p, r, f.Size(), f.Mode()); err != nil {
-			return wrapError(err, opts.FileName)
-		}
-		// Update the file modification time to the one set in the archive.
-		if err := fs.Chtimes(p, f.ModTime(), f.ModTime()); err != nil {
-			return wrapError(err, opts.FileName)
 		}
 		return nil
 	})

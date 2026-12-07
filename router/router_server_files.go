@@ -516,6 +516,85 @@ func postServerDecompressFiles(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+// postServerExtractFiles extracts an archive into a destination directory,
+// without replacing files that already exist unless that was asked for.
+//
+// This is separate from the decompress endpoint, which always extracts into the
+// directory of the request and replaces existing files. A Wings that does not
+// have this endpoint responds with a 404, so that a request that depends on the
+// destination or on files not being replaced is never carried out as a plain
+// decompress.
+//
+// If extracting would replace files, or needs a file where there is a
+// directory or the reverse, nothing is changed and a 409 is returned with the
+// paths that conflict, relative to the destination.
+func postServerExtractFiles(c *gin.Context) {
+	var data struct {
+		RootPath    string `json:"root"`
+		File        string `json:"file"`
+		Destination string `json:"destination"`
+		Overwrite   bool   `json:"overwrite"`
+	}
+	if err := c.BindJSON(&data); err != nil {
+		return
+	}
+
+	s := middleware.ExtractServer(c)
+	lg := middleware.ExtractLogger(c).WithFields(log.Fields{
+		"root_path":   data.RootPath,
+		"file":        data.File,
+		"destination": data.Destination,
+		"overwrite":   data.Overwrite,
+	})
+	lg.Info("starting file extraction")
+
+	err := s.Filesystem().ExtractFile(context.Background(), filesystem.ExtractOptions{
+		Directory:   data.RootPath,
+		File:        data.File,
+		Destination: data.Destination,
+		Overwrite:   data.Overwrite,
+	})
+	if err != nil {
+		var conflict *filesystem.ExtractConflictError
+		switch {
+		case errors.As(err, &conflict):
+			msg := "Extracting this archive would overwrite files that already exist."
+			if conflict.Code == filesystem.ErrCodeExtractBlocked {
+				msg = "This archive contains files or directories that cannot replace existing ones of a different type."
+			}
+			conflicts := conflict.Conflicts
+			if conflicts == nil {
+				conflicts = []string{}
+			}
+			c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+				"error":     msg,
+				"code":      string(conflict.Code),
+				"conflicts": conflicts,
+				"total":     conflict.Total,
+			})
+		case filesystem.IsErrorCode(err, filesystem.ErrCodeUnknownArchive):
+			lg.WithField("error", err).Warn("failed to extract file: unknown archive format")
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The archive provided is in a format Wings does not understand."})
+		case errors.Is(err, filesystem.ErrInvalidDestination),
+			errors.Is(err, filesystem.ErrDestinationOutsideRoot):
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The destination is not a valid directory within this server."})
+		case errors.Is(err, filesystem.ErrDestinationNotDirectory):
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The destination already exists and is not a directory."})
+		case errors.Is(err, filesystem.ErrEntryOutsideDestination):
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The archive contains files that would be extracted outside of the destination."})
+		case strings.Contains(err.Error(), "text file busy"):
+			lg.WithField("error", errors.WithStackIf(err)).Warn("failed to extract file: text file busy")
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error": "One or more files this archive is attempting to overwrite are currently in use by another process. Please try again.",
+			})
+		default:
+			middleware.CaptureAndAbort(c, err)
+		}
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 type chmodFile struct {
 	File string `json:"file"`
 	Mode string `json:"mode"`
