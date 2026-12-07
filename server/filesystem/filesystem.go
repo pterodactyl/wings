@@ -304,16 +304,22 @@ func (fs *Filesystem) chownFile(name string) error {
 // every directory it creates to the server user so they are not left owned by
 // the user Wings runs as.
 func (fs *Filesystem) mkdirAll(p string, mode ufs.FileMode) error {
+	_, err := fs.mkdirAllCreated(p, mode)
+	return err
+}
+
+// mkdirAllCreated is mkdirAll, but also returns the directories that it created.
+func (fs *Filesystem) mkdirAllCreated(p string, mode ufs.FileMode) ([]string, error) {
 	created, err := fs.unixFS.MkdirAll(p, mode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, dir := range created {
 		if err := fs.chownFile(dir); err != nil {
-			return err
+			return created, err
 		}
 	}
-	return nil
+	return created, nil
 }
 
 // Chown recursively iterates over a file or directory and sets the permissions on all of the
