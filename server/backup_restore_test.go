@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,13 +23,18 @@ import (
 
 const restoreTestUUID = "6a3c2f6e-1b7d-4c8e-9f0a-2d4b6c8e0f12"
 
-// restoreTestClient only implements the Panel call that RestoreBackup makes.
+// restoreTestClient only implements the Panel calls that backup/restore tests make.
 type restoreTestClient struct {
 	remote.Client
+	backupStatusErr error
 }
 
 func (restoreTestClient) SendRestorationStatus(context.Context, string, bool) error {
 	return nil
+}
+
+func (c restoreTestClient) SetBackupStatus(context.Context, string, remote.BackupRequest) error {
+	return c.backupStatusErr
 }
 
 // restoreTestEnvironment reports the container as offline so RestoreBackup does
@@ -192,4 +198,21 @@ func TestRestoreTruncatesBeforeRestoring(t *testing.T) {
 	after, err := os.Stat(root)
 	require.NoError(t, err)
 	assert.True(t, os.SameFile(before, after), "the server directory should be kept")
+}
+
+// If reporting a completed backup to the Panel fails, Backup deletes the local
+// archive and returns the notification error.
+func TestBackupReturnsNotifyErrorAndRemovesArchive(t *testing.T) {
+	s, backupDir, root := newRestoreTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file.txt"), []byte("hello"), 0o644))
+
+	notifyErr := errors.New("panel unavailable")
+	s.client = restoreTestClient{backupStatusErr: notifyErr}
+
+	b := backup.NewLocal(s.client, restoreTestUUID, "")
+	err := s.Backup(b)
+	require.ErrorIs(t, err, notifyErr)
+
+	_, statErr := os.Stat(filepath.Join(backupDir, restoreTestUUID+".tar.gz"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "backup archive should be removed when Panel notification fails")
 }
