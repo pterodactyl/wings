@@ -76,12 +76,14 @@ func (b *LocalBackup) Generate(ctx context.Context, fsys *filesystem.Filesystem,
 
 	b.log().WithField("path", b.Path()).Info("creating backup for server")
 	if err := a.Create(ctx, b.Path()); err != nil {
+		_ = os.Remove(b.Path())
 		return nil, err
 	}
 	b.log().Info("created backup successfully")
 
 	ad, err := b.Details(ctx, nil)
 	if err != nil {
+		_ = os.Remove(b.Path())
 		return nil, errors.WrapIf(err, "backup: failed to get archive details for local backup")
 	}
 	return ad, nil

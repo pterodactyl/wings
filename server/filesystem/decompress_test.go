@@ -46,6 +46,61 @@ func TestDecompressSingleFileReplacesExistingContent(t *testing.T) {
 	assert.Equal(t, "hello", string(got))
 }
 
+func TestDecompressSingleFileUppercaseExtension(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	require.NoError(t, rfs.CreateServerFile("LOG.GZ", gzipBytes(t, []byte("log-data"))))
+	require.NoError(t, fs.DecompressFile(context.Background(), "/", "LOG.GZ"))
+
+	got, err := os.ReadFile(filepath.Join(rfs.root, "server", "LOG"))
+	require.NoError(t, err)
+	assert.Equal(t, "log-data", string(got))
+
+	_, err = os.Stat(filepath.Join(rfs.root, "server", "LOG.GZ"))
+	require.NoError(t, err, "source archive should not be deleted")
+}
+
+func TestDecompressSingleFileWithoutExtensionPreservesSource(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	raw := gzipBytes(t, []byte("nbt-payload"))
+	require.NoError(t, rfs.CreateServerFile("level.dat", raw))
+	require.NoError(t, fs.DecompressFile(context.Background(), "/", "level.dat"))
+
+	gotSrc, err := os.ReadFile(filepath.Join(rfs.root, "server", "level.dat"))
+	require.NoError(t, err)
+	assert.Equal(t, raw, gotSrc, "original file must remain intact")
+
+	gotOut, err := os.ReadFile(filepath.Join(rfs.root, "server", "level.dat.decompressed"))
+	require.NoError(t, err)
+	assert.Equal(t, "nbt-payload", string(gotOut))
+}
+
+type failingFlushWriter struct {
+	limit int
+	wrote int
+}
+
+func (w *failingFlushWriter) Write(p []byte) (int, error) {
+	if w.wrote+len(p) > w.limit {
+		return 0, os.ErrClosed
+	}
+	w.wrote += len(p)
+	return len(p), nil
+}
+
+func TestArchiveStreamReturnsCloseError(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+	require.NoError(t, rfs.CreateServerFileFromString("a.txt", "hello"))
+
+	a := &Archive{Filesystem: fs}
+	err := a.Stream(context.Background(), &failingFlushWriter{limit: 10})
+	require.Error(t, err, "expected Stream to report write/close error on flush")
+}
+
 // A single file decompressed from a compressed archive is owned by the server
 // user, like every other extracted file.
 func TestDecompressSingleFileOwnedByServerUser(t *testing.T) {

@@ -98,28 +98,36 @@ func (p *SinkPool) Push(data []byte) {
 	defer p.mu.RUnlock()
 
 	var wg sync.WaitGroup
-	wg.Add(len(p.sinks))
 	for _, c := range p.sinks {
-		go func(c chan []byte) {
-			defer wg.Done()
+		if c == nil {
+			continue
+		}
+		// Buffered sinks use a non-blocking ring buffer so a slow consumer
+		// never stalls other listeners or caps console throughput.
+		if cap(c) > 0 {
 			select {
 			case c <- data:
-			case <-time.After(10 * time.Millisecond):
-				// If we cannot send the message to the channel within 10ms,
-				// then try to drop the oldest message from the channel, then
-				// send our message.
+			default:
 				select {
 				case <-c:
-					// Only attempt to send the message if we were able to make
-					// space for it on the channel.
 					select {
 					case c <- data:
 					default:
 					}
 				default:
-					// Do nothing, this is a fallthrough if there is nothing to
-					// read from c.
 				}
+			}
+			continue
+		}
+
+		// Unbuffered sinks have no queue to evict from, so deliver concurrently
+		// with a brief timeout.
+		wg.Add(1)
+		go func(c chan []byte) {
+			defer wg.Done()
+			select {
+			case c <- data:
+			case <-time.After(10 * time.Millisecond):
 			}
 		}(c)
 	}

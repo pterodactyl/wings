@@ -72,7 +72,7 @@ func (s *Server) processConsoleOutputEvent(v []byte) {
 	//
 	// In the interest of building highly efficient software, that code has been removed
 	// here, and we'll rely on the host to detect bad actors through their own means.
-	if !s.Throttler().Allow() {
+	if !s.Throttler().AllowBytes(len(v)) {
 		return
 	}
 

@@ -64,7 +64,17 @@ func newConsoleThrottle(lines uint64, period time.Duration) *ConsoleThrottle {
 // If output is allowed, the lock on the throttler is released and the next time
 // it is triggered the strike function will be re-executed.
 func (ct *ConsoleThrottle) Allow() bool {
-	if !ct.limit.Try() {
+	return ct.AllowBytes(1)
+}
+
+// AllowBytes charges at least one line unit, plus one unit per KiB of line
+// length so very long lines cannot bypass the console throttle.
+func (ct *ConsoleThrottle) AllowBytes(n int) bool {
+	cost := uint64(1)
+	if n > 1024 {
+		cost = uint64((n + 1023) / 1024)
+	}
+	if !ct.limit.TryN(cost) {
 		if err := ct.lock.Acquire(); err == nil {
 			if ct.strike != nil {
 				ct.strike()

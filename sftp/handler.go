@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -211,7 +212,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	}
 	// Chown may or may not have been called in the touch function, so always do
 	// it at this point to avoid the file being improperly owned.
-	_ = h.fs.Chown(request.Filepath)
+	_ = h.fs.ChownOne(request.Filepath)
 	event := server.ActivitySftpWrite
 	if permission == PermissionFileCreate {
 		event = server.ActivitySftpCreate
@@ -264,16 +265,37 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileUpdate) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		mode, err := setstatMode(request)
-		if err != nil {
-			return err
+		if request.Flags&sftpAttributeExtended != 0 {
+			return sftp.ErrSSHFxBadMessage
 		}
-		if err := h.fs.Chmod(request.Filepath, mode); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return sftp.ErrSSHFxNoSuchFile
+		attrs := request.Attributes()
+		if attrs == nil {
+			return sftp.ErrSSHFxBadMessage
+		}
+		flags := request.AttrFlags()
+		if flags.Permissions {
+			mode, err := setstatMode(request)
+			if err != nil {
+				return err
 			}
-			l.WithField("error", err).Error("failed to perform setstat on item")
-			return sftp.ErrSSHFxFailure
+			if err := h.fs.Chmod(request.Filepath, mode); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return sftp.ErrSSHFxNoSuchFile
+				}
+				l.WithField("error", err).Error("failed to perform setstat on item")
+				return sftp.ErrSSHFxFailure
+			}
+		}
+		if flags.Acmodtime {
+			atime := time.Unix(int64(attrs.Atime), 0)
+			mtime := time.Unix(int64(attrs.Mtime), 0)
+			if err := h.fs.Chtimes(request.Filepath, atime, mtime); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return sftp.ErrSSHFxNoSuchFile
+				}
+				l.WithField("error", err).Error("failed to update timestamps on item")
+				return sftp.ErrSSHFxFailure
+			}
 		}
 	// Support renaming a file (aka Move).
 	case "Rename":
@@ -349,7 +371,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	// Not failing here is intentional. We still made the file, it is just owned incorrectly
 	// and will likely cause some issues. There is no logical check for if the file was removed
 	// because both of those cases (Rmdir, Remove) have an explicit return rather than break.
-	if err := h.fs.Chown(target); err != nil {
+	if err := h.fs.ChownOne(target); err != nil {
 		l.WithField("error", err).Warn("error chowning file")
 	}
 

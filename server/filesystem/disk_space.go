@@ -163,39 +163,50 @@ func (fs *Filesystem) walkDiskUsage() (int64, error) {
 	fs.lookupInProgress.Store(true)
 	defer fs.lookupInProgress.Store(false)
 
-	// Writes are not blocked while walking the directory, so keep track of the space reserved for
-	// writes that are in progress at any point during the walk.
-	fs.mu.Lock()
-	fs.walking = true
-	fs.walkReserved = fs.reserved
-	fs.mu.Unlock()
+	var (
+		usage int64
+		err   error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		// Writes are not blocked while walking the directory, so keep track of the space reserved for
+		// writes that are in progress at any point during the walk.
+		fs.mu.Lock()
+		fs.walking = true
+		fs.walkDirty = false
+		fs.walkReserved = fs.reserved
+		fs.mu.Unlock()
 
-	// If there is no size its either because there is no data (in which case running this function
-	// will have effectively no impact), or there is nothing in the cache, in which case we need to
-	// grab the size of their data directory. This is a taxing operation, so we want to store it in
-	// the cache once we've gotten it.
-	size, err := fs.DirectorySize("/")
+		var size int64
+		size, err = fs.DirectorySize("/")
+
+		fs.mu.Lock()
+		usage = size + fs.walkReserved
+		dirty := fs.walkDirty
+		if err != nil {
+			// A walk that failed part of the way through has only counted some of the files, so
+			// never lower the usage because of one.
+			usage = max(usage, fs.unixFS.Usage())
+		} else if dirty && attempt == 0 {
+			// A write completed while the walk was running and may have landed
+			// in a directory the walk had already visited; retry once to settle.
+			fs.walking = false
+			fs.mu.Unlock()
+			continue
+		} else if dirty {
+			// Writes are still completing continuously during the retry walk;
+			// avoid lowering cached usage below what was tracked.
+			usage = max(usage, fs.unixFS.Usage())
+		}
+		fs.walkFailed.Store(err != nil)
+		fs.unixFS.SetUsage(usage)
+		fs.walking = false
+		fs.mu.Unlock()
+		break
+	}
 
 	// Always record the lookup, even if there is an error, so that a persistent error does not
 	// cause the disk to be walked on every call.
 	fs.lastLookupTime.Set(time.Now())
-
-	// The walk may or may not have seen the data written by writes that are still in progress, so
-	// add the space reserved for them. Otherwise, a write that started before the walk could write
-	// past the disk limit. Writes that finished during the walk are not added, since the walk has
-	// usually already counted them, and counting them twice could make the server appear to be
-	// over its limit. Either error is corrected by the next walk.
-	fs.mu.Lock()
-	usage := size + fs.walkReserved
-	if err != nil {
-		// A walk that failed part of the way through has only counted some of the files, so
-		// never lower the usage because of one.
-		usage = max(usage, fs.unixFS.Usage())
-	}
-	fs.walkFailed.Store(err != nil)
-	fs.unixFS.SetUsage(usage)
-	fs.walking = false
-	fs.mu.Unlock()
 
 	return usage, err
 }
@@ -294,6 +305,9 @@ func (fs *Filesystem) releaseDisk(reserved int64, used int64) {
 	fs.reserved -= reserved
 	if fs.walking {
 		fs.walkReserved = max(fs.walkReserved-reserved, 0)
+		if used > 0 {
+			fs.walkDirty = true
+		}
 	}
 	fs.unixFS.Add(used - reserved)
 }
@@ -306,5 +320,8 @@ func (fs *Filesystem) adjustDisk(size int64) int64 {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
+	if fs.walking && size > 0 {
+		fs.walkDirty = true
+	}
 	return fs.unixFS.Add(size)
 }

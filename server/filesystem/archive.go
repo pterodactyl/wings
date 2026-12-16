@@ -107,7 +107,11 @@ func (a *Archive) Create(ctx context.Context, dst string) error {
 		writer = f
 	}
 
-	return a.Stream(ctx, writer)
+	if err := a.Stream(ctx, writer); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 type walkFunc func(dirfd int, name, relative string, d ufs.DirEntry) error
@@ -185,13 +189,14 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	}
 
 	// Create a new gzip writer around the file.
-	gw, _ := pgzip.NewWriterLevel(w, compressionLevel)
+	gw, err := pgzip.NewWriterLevel(w, compressionLevel)
+	if err != nil {
+		return err
+	}
 	_ = gw.SetConcurrency(1<<20, 1)
-	defer gw.Close()
 
 	// Create a new tar writer around the gzip writer.
 	tw := tar.NewWriter(gw)
-	defer tw.Close()
 
 	a.w = NewTarProgress(tw, a.Progress)
 
@@ -201,11 +206,13 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	dirfd, name, closeFd, err := fs.SafePath(a.BaseDirectory)
 	defer closeFd()
 	if err != nil {
+		_ = tw.Close()
+		_ = gw.Close()
 		return err
 	}
 
 	// Recursively walk the base directory.
-	return fs.WalkDirat(dirfd, name, func(dirfd int, name, relative string, d ufs.DirEntry, err error) error {
+	walkErr := fs.WalkDirat(dirfd, name, func(dirfd int, name, relative string, d ufs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -216,6 +223,16 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 			return callback(dirfd, name, relative, d)
 		}
 	})
+
+	twErr := tw.Close()
+	gwErr := gw.Close()
+	if walkErr != nil {
+		return walkErr
+	}
+	if twErr != nil {
+		return twErr
+	}
+	return gwErr
 }
 
 // Callback function used to determine if a given file should be included in the archive

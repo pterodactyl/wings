@@ -4,12 +4,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
 
 	"github.com/pterodactyl/wings/server"
+	"github.com/pterodactyl/wings/server/filesystem"
 )
 
 type writeAtFunc func([]byte, int64) (int, error)
@@ -192,5 +195,63 @@ func TestSetstatMode(t *testing.T) {
 				t.Fatalf("expected mode %04o, got %04o", tt.expected, mode)
 			}
 		})
+	}
+}
+
+func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
+	setSessionTestConfig(t)
+
+	root := t.TempDir()
+	dirPath := filepath.Join(root, "subdir")
+	filePath := filepath.Join(root, "run.sh")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte("#!/bin/sh\n"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filePath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys, err := filesystem.New(root, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{
+		server:      srv,
+		fs:          fsys,
+		permissions: []string{PermissionFileUpdate},
+		logger:      log.WithField("test", t.Name()),
+	}
+
+	for _, tc := range []struct {
+		rel  string
+		abs  string
+		want os.FileMode
+	}{
+		{rel: "/subdir", abs: dirPath, want: 0o755},
+		{rel: "/run.sh", abs: filePath, want: 0o750},
+	} {
+		req := pkgsftp.NewRequest("Setstat", tc.rel)
+		req.Flags = 8 // SSH_FILEXFER_ATTR_ACMODTIME only
+		req.Attrs = make([]byte, 8)
+		binary.BigEndian.PutUint32(req.Attrs[0:4], 1700000000)
+		binary.BigEndian.PutUint32(req.Attrs[4:8], 1700000000)
+
+		if err := h.Filecmd(req); err != nil && !errors.Is(err, pkgsftp.ErrSSHFxOk) {
+			t.Fatalf("Setstat(%s) failed: %v", tc.rel, err)
+		}
+		st, err := os.Stat(tc.abs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != tc.want {
+			t.Fatalf("expected %s mode %04o to be preserved, got %04o", tc.rel, tc.want, st.Mode().Perm())
+		}
 	}
 }

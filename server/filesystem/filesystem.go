@@ -30,8 +30,10 @@ type Filesystem struct {
 	// reserved is the space reserved by writes that have not finished yet.
 	reserved int64
 	// walking is set while the disk usage is being calculated, during which
-	// walkReserved is the space reserved by writes in progress at any point.
+	// walkReserved is the space reserved by writes in progress at any point and
+	// walkDirty tracks whether any write completed during the walk.
 	walking      bool
+	walkDirty    bool
 	walkReserved int64
 
 	// lookupMu prevents the disk usage from being calculated more than once
@@ -313,6 +315,28 @@ func (fs *Filesystem) mkdirAll(p string, mode ufs.FileMode) error {
 		if err := fs.chownFile(dir); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ChownOne sets ownership on a single file or directory entry without
+// recursively walking its descendants.
+func (fs *Filesystem) ChownOne(p string) error {
+	if fs.isTest {
+		return nil
+	}
+
+	uid := config.Get().System.User.Uid
+	gid := config.Get().System.User.Gid
+
+	dirfd, name, closeFd, err := fs.unixFS.SafePath(p)
+	defer closeFd()
+	if err != nil {
+		return err
+	}
+
+	if err := fs.unixFS.Lchownat(dirfd, name, uid, gid); err != nil {
+		return errors.Wrap(err, "server/filesystem: chown: failed to chown path")
 	}
 	return nil
 }

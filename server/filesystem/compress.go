@@ -246,8 +246,19 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 			return nil
 		}
 
-		// Strip the compression suffix
-		p := filepath.Join(opts.Directory, strings.TrimSuffix(opts.FileName, opts.Format.Extension()))
+		// Strip the compression suffix case-insensitively. If the filename does
+		// not carry the format's extension (e.g. a gzipped .dat file), write to
+		// a distinct sibling path so we never truncate or delete the source file.
+		ext := opts.Format.Extension()
+		outName := opts.FileName
+		if ext != "" && len(outName) > len(ext) && strings.EqualFold(outName[len(outName)-len(ext):], ext) {
+			outName = outName[:len(outName)-len(ext)]
+		}
+		srcPath := filepath.Clean(filepath.Join(opts.Directory, opts.FileName))
+		p := filepath.Clean(filepath.Join(opts.Directory, outName))
+		if p == srcPath {
+			p = srcPath + ".decompressed"
+		}
 
 		// Make sure it's not ignored
 		if err := fs.IsIgnored(p); err != nil {

@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -199,20 +200,50 @@ func (fu *s3FileUploader) backoff(ctx context.Context) backoff.BackOffContext {
 //
 // Once uploaded the ETag is returned to the caller.
 func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int64) (string, error) {
-	r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, nil)
-	if err != nil {
-		return "", errors.Wrap(err, "backup: could not create request for S3")
+	// If the underlying reader is seekable (e.g. *os.File), record the starting
+	// offset so retries rewind cleanly without buffering the part in memory.
+	// Otherwise read the part once into memory so retries resend the full body.
+	var (
+		seeker   io.ReadSeeker
+		startPos int64
+		buffered []byte
+	)
+	if rs, ok := fu.ReadCloser.(io.ReadSeeker); ok {
+		pos, err := rs.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return "", errors.Wrap(err, "backup: failed to determine S3 part offset")
+		}
+		seeker = rs
+		startPos = pos
+	} else {
+		var err error
+		buffered, err = io.ReadAll(io.LimitReader(fu.ReadCloser, size))
+		if err != nil {
+			return "", errors.Wrap(err, "backup: failed to read S3 part")
+		}
+		size = int64(len(buffered))
 	}
 
-	r.ContentLength = size
-	r.Header.Add("Content-Length", strconv.Itoa(int(size)))
-	r.Header.Add("Content-Type", "application/x-gzip")
-
-	// Limit the reader to the size of the part.
-	r.Body = Reader{Reader: io.LimitReader(fu.ReadCloser, size)}
-
 	var etag string
-	err = backoff.Retry(func() error {
+	err := backoff.Retry(func() error {
+		var body io.ReadCloser
+		if seeker != nil {
+			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
+				return backoff.Permanent(errors.Wrap(err, "backup: failed to rewind S3 part"))
+			}
+			body = Reader{Reader: io.LimitReader(seeker, size)}
+		} else {
+			body = io.NopCloser(bytes.NewReader(buffered))
+		}
+
+		r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, body)
+		if err != nil {
+			return backoff.Permanent(errors.Wrap(err, "backup: could not create request for S3"))
+		}
+		r.ContentLength = size
+		r.Header.Add("Content-Length", strconv.FormatInt(size, 10))
+		r.Header.Add("Content-Type", "application/x-gzip")
+
 		res, err := fu.client.Do(r)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

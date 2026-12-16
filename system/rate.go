@@ -25,6 +25,15 @@ func NewRate(limit uint64, duration time.Duration) *Rate {
 // Try returns true if under the rate limit defined, or false if the rate limit
 // has been exceeded for the current duration.
 func (r *Rate) Try() bool {
+	return r.TryN(1)
+}
+
+// TryN attempts to consume n units from the rate limiter, returning false if
+// doing so would exceed the configured limit for the current window.
+func (r *Rate) TryN(n uint64) bool {
+	if n == 0 {
+		n = 1
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -33,11 +42,10 @@ func (r *Rate) Try() bool {
 		r.count = 0
 		r.last = now
 	}
-	if (r.count + 1) > r.limit {
+	if n > r.limit || r.count > r.limit-n {
 		return false
 	}
-	// Hit this once, and return.
-	r.count = r.count + 1
+	r.count += n
 	return true
 }
 
