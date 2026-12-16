@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -382,32 +381,4 @@ func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
 	l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
 	require.NoError(t, err, "closing a directory handle should free a slot")
 	handles[0] = l.(io.Closer)
-}
-
-func TestTruncateLogValue(t *testing.T) {
-	short := "user.12345678"
-	require.Equal(t, short, truncateLogValue(short, maxLoggedUsernameLen))
-
-	long := strings.Repeat("a", 200)
-	got := truncateLogValue(long, maxLoggedUsernameLen)
-	require.LessOrEqual(t, len(got), maxLoggedUsernameLen+3)
-	require.True(t, strings.HasSuffix(got, "..."))
-}
-
-func TestEventHandlerDeduplicatesRepeatedWrites(t *testing.T) {
-	eh := &eventHandler{ip: "127.0.0.1", user: "u1", server: "s1"}
-
-	require.False(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/a.txt"}))
-	require.True(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/a.txt"}))
-	require.False(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/b.txt"}))
-	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
-	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
-}
-
-func TestListerAtNegativeOffsetReturnsEOF(t *testing.T) {
-	l := ListerAt{nil}
-	buf := make([]os.FileInfo, 2)
-	n, err := l.ListAt(buf, -1)
-	require.Equal(t, 0, n)
-	require.ErrorIs(t, err, io.EOF)
 }

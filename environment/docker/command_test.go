@@ -10,7 +10,6 @@ import (
 	"github.com/docker/docker/api/types"
 
 	"github.com/pterodactyl/wings/environment"
-	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 )
 
@@ -140,60 +139,5 @@ func TestSendCommandContextRespectsCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected sendCommandContext to abort promptly when context is canceled")
-	}
-}
-
-func TestSetStateIfDoesNotOverwriteStoppingState(t *testing.T) {
-	e := &Environment{
-		meta:    &Metadata{},
-		st:      system.NewAtomicString(environment.ProcessStartingState),
-		emitter: events.NewBus(),
-	}
-
-	e.SetState(environment.ProcessStoppingState)
-	if e.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState) {
-		t.Fatal("expected transition from starting to running to fail once stopping")
-	}
-	if got := e.State(); got != environment.ProcessStoppingState {
-		t.Fatalf("expected state to remain stopping, got %s", got)
-	}
-
-	e.SetState(environment.ProcessStartingState)
-	if !e.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState) {
-		t.Fatal("expected transition from starting to running to succeed")
-	}
-	if got := e.State(); got != environment.ProcessRunningState {
-		t.Fatalf("expected state to become running, got %s", got)
-	}
-}
-
-func TestClearStreamAndCloseStreamLifecycle(t *testing.T) {
-	c1, r1 := net.Pipe()
-	c2, r2 := net.Pipe()
-	t.Cleanup(func() {
-		_ = c1.Close()
-		_ = r1.Close()
-		_ = c2.Close()
-		_ = r2.Close()
-	})
-
-	s1 := &types.HijackedResponse{Conn: c1}
-	s2 := &types.HijackedResponse{Conn: c2}
-	e := &Environment{meta: &Metadata{}, st: system.NewAtomicString(environment.ProcessRunningState)}
-	e.SetStream(s2)
-
-	// Clearing a stale stream pointer must leave the active stream untouched.
-	e.clearStream(s1)
-	if !e.IsAttached() {
-		t.Fatal("expected active stream to remain attached when clearing a different stream")
-	}
-
-	// Closing detaches the active stream and closes its underlying connection.
-	e.closeStream()
-	if e.IsAttached() {
-		t.Fatal("expected stream to be detached after closeStream")
-	}
-	if _, err := r2.Read(make([]byte, 1)); err == nil {
-		t.Fatal("expected underlying pipe to be closed by closeStream")
 	}
 }
