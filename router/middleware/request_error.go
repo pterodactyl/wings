@@ -10,7 +10,6 @@ import (
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
-	"github.com/pterodactyl/wings/internal/ufs"
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/server/filesystem"
 )
@@ -122,7 +121,9 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrNotExist) ||
 		filesystem.IsErrorCode(err, filesystem.ErrCodePathResolution) ||
-		strings.Contains(err.Error(), "resolves to a location outside the server root") {
+		errors.Is(err, filesystem.ErrBadPathResolution) ||
+		strings.Contains(err.Error(), "resolves to a location outside the server root") ||
+		strings.Contains(err.Error(), "path escapes from parent") {
 		return http.StatusNotFound, "The requested resources was not found on the system."
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) || strings.Contains(err.Error(), "filesystem: file access prohibited") {
@@ -131,7 +132,7 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) || strings.Contains(err.Error(), "filesystem: is a directory") {
 		return http.StatusBadRequest, "Cannot perform that action: file is a directory."
 	}
-	if errors.Is(err, ufs.ErrNotRegular) {
+	if filesystem.IsErrorCode(err, filesystem.ErrCodeNotRegular) || errors.Is(err, filesystem.ErrNotRegular) {
 		return http.StatusBadRequest, "Cannot perform that action: not a regular file."
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) || strings.Contains(err.Error(), "filesystem: not enough disk space") {

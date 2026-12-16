@@ -13,7 +13,6 @@ import (
 	"gopkg.in/ini.v1"
 
 	"github.com/pterodactyl/wings/config"
-	"github.com/pterodactyl/wings/internal/ufs"
 )
 
 func setParserTestConfig(t *testing.T, iface string) {
@@ -211,7 +210,7 @@ func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
 
 type oversizedStubFile struct {
-	ufs.File
+	ConfigFile
 	size int64
 }
 

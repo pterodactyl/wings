@@ -1,22 +1,21 @@
 package filesystem
 
 import (
+	iofs "io/fs"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"golang.org/x/sys/unix"
-
-	"github.com/pterodactyl/wings/internal/ufs"
 )
 
 type SpaceCheckingOpts struct {
 	AllowStaleResponse bool
 }
 
-// TODO: can this be replaced with some sort of atomic? Like atomic.Pointer?
 type usageLookupTime struct {
 	sync.RWMutex
 	value time.Time
@@ -40,12 +39,12 @@ func (ult *usageLookupTime) Get() time.Time {
 // MaxDisk returns the maximum amount of disk space that this Filesystem
 // instance is allowed to use.
 func (fs *Filesystem) MaxDisk() int64 {
-	return fs.unixFS.Limit()
+	return fs.quota.Limit()
 }
 
 // SetDiskLimit sets the disk space limit for this Filesystem instance.
 func (fs *Filesystem) SetDiskLimit(i int64) {
-	fs.unixFS.SetLimit(i)
+	fs.quota.SetLimit(i)
 }
 
 // The same concept as HasSpaceAvailable however this will return an error if there is
@@ -71,11 +70,7 @@ func (fs *Filesystem) HasSpaceAvailable(allowStaleValue bool) bool {
 		log.WithField("root", fs.Path()).WithField("error", err).Warn("failed to determine root fs directory size")
 	}
 
-	// If space is -1 or 0 just return true, means they're allowed unlimited.
-	//
-	// Technically we could skip disk space calculation because we don't need to check if the
-	// server exceeds its limit but because this method caches the disk usage it would be best
-	// to calculate the disk usage and always return true.
+	// If space is 0 just return true, meaning unlimited.
 	if fs.MaxDisk() == 0 {
 		return true
 	}
@@ -91,20 +86,11 @@ func (fs *Filesystem) HasSpaceAvailable(allowStaleValue bool) bool {
 // function for critical logical checks. It should only be used in areas where the actual disk usage
 // does not need to be perfect, e.g. API responses for server resource usage.
 func (fs *Filesystem) CachedUsage() int64 {
-	return fs.unixFS.Usage()
+	return fs.quota.Usage()
 }
 
-// Internal helper function to allow other parts of the codebase to check the total used disk space
-// as needed without overly taxing the system. This will prioritize the value from the cache to avoid
-// excessive IO usage. We will only walk the filesystem and determine the size of the directory if there
-// is no longer a cached value.
-//
-// If "allowStaleValue" is set to true, a stale value MAY be returned to the caller if there is an
-// expired cache value AND there is currently another lookup in progress. If there is no cached value but
-// no other lookup is in progress, a fresh disk space response will be returned to the caller.
-//
-// This is primarily to avoid a bunch of I/O operations from piling up on the server, especially on servers
-// with a large amount of files.
+// DiskUsage returns the total used disk space for the server, prioritizing the
+// cached value to avoid excessive I/O.
 func (fs *Filesystem) DiskUsage(allowStaleValue bool) (int64, error) {
 	// A disk check interval of 0 means this functionality is completely disabled.
 	if fs.diskCheckInterval == 0 {
@@ -112,13 +98,9 @@ func (fs *Filesystem) DiskUsage(allowStaleValue bool) (int64, error) {
 	}
 
 	if !fs.lastLookupTime.Get().After(time.Now().Add(time.Second * fs.diskCheckInterval * -1)) {
-		// If we are now allowing a stale response go ahead  and perform the lookup and return the fresh
-		// value. This is a blocking operation to the calling process.
 		if !allowStaleValue {
 			return fs.refreshDiskUsage()
 		} else if fs.lookupInProgress.CompareAndSwap(false, true) {
-			// Otherwise, if we allow a stale value and there isn't a valid item in the cache and we aren't
-			// currently performing a lookup, just do the disk usage calculation in the background.
 			go func(fs *Filesystem) {
 				defer fs.lookupInProgress.Store(false)
 				if _, err := fs.refreshDiskUsage(); err != nil {
@@ -128,8 +110,7 @@ func (fs *Filesystem) DiskUsage(allowStaleValue bool) (int64, error) {
 		}
 	}
 
-	// Return the currently cached value back to the calling function.
-	return fs.unixFS.Usage(), nil
+	return fs.quota.Usage(), nil
 }
 
 // refreshDiskUsage updates the currently used disk space for a server, unless
@@ -139,15 +120,13 @@ func (fs *Filesystem) refreshDiskUsage() (int64, error) {
 	defer fs.lookupMu.Unlock()
 
 	if fs.lastLookupTime.Get().After(time.Now().Add(time.Second * fs.diskCheckInterval * -1)) {
-		return fs.unixFS.Usage(), nil
+		return fs.quota.Usage(), nil
 	}
 	return fs.walkDiskUsage()
 }
 
 // Updates the currently used disk space for a server.
 func (fs *Filesystem) updateCachedDiskUsage() (int64, error) {
-	// Obtain an exclusive lock on this process so that we don't unintentionally run it at the same
-	// time as another running process.
 	fs.lookupMu.Lock()
 	defer fs.lookupMu.Unlock()
 
@@ -157,9 +136,6 @@ func (fs *Filesystem) updateCachedDiskUsage() (int64, error) {
 // walkDiskUsage walks the disk and updates the cached usage. The caller must
 // hold lookupMu.
 func (fs *Filesystem) walkDiskUsage() (int64, error) {
-	// Signal that we're currently updating the disk size so that other calls to the disk checking
-	// functions can determine if they should queue up additional calls to this function. Ensure that
-	// we always set this back to "false" when this process is done executing.
 	fs.lookupInProgress.Store(true)
 	defer fs.lookupInProgress.Store(false)
 
@@ -185,7 +161,7 @@ func (fs *Filesystem) walkDiskUsage() (int64, error) {
 		if err != nil {
 			// A walk that failed part of the way through has only counted some of the files, so
 			// never lower the usage because of one.
-			usage = max(usage, fs.unixFS.Usage())
+			usage = max(usage, fs.quota.Usage())
 		} else if dirty && attempt == 0 {
 			// A write completed while the walk was running and may have landed
 			// in a directory the walk had already visited; retry once to settle.
@@ -195,10 +171,10 @@ func (fs *Filesystem) walkDiskUsage() (int64, error) {
 		} else if dirty {
 			// Writes are still completing continuously during the retry walk;
 			// avoid lowering cached usage below what was tracked.
-			usage = max(usage, fs.unixFS.Usage())
+			usage = max(usage, fs.quota.Usage())
 		}
 		fs.walkFailed.Store(err != nil)
-		fs.unixFS.SetUsage(usage)
+		fs.quota.SetUsage(usage)
 		fs.walking = false
 		fs.mu.Unlock()
 		break
@@ -211,24 +187,103 @@ func (fs *Filesystem) walkDiskUsage() (int64, error) {
 	return usage, err
 }
 
-// DirectorySize calculates the size of a directory and its descendants.
-func (fs *Filesystem) DirectorySize(root string) (int64, error) {
-	dirfd, name, closeFd, err := fs.unixFS.SafePath(root)
-	defer closeFd()
+// fileDiskSize returns the larger of a regular file's logical size and its
+// allocated block size, matching du-like accounting for sparse and non-sparse files.
+func fileDiskSize(info os.FileInfo) int64 {
+	size := info.Size()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		allocated := st.Blocks * 512
+		if allocated > size {
+			size = allocated
+		}
+	}
+	return size
+}
+
+// freedBy returns the space freed by removing a single file entry. A regular
+// file with additional hard links keeps occupying its disk space until its last
+// link is removed.
+func freedBy(info os.FileInfo) int64 {
+	if !info.Mode().IsRegular() {
+		return 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return 0
+	}
+	return info.Size()
+}
+
+// freedByDirectory returns the space freed by removing dir and its contents. A
+// hard-linked file is only counted if all of its links reside inside dir.
+func (fs *Filesystem) freedByDirectory(root *os.Root, dir string) (int64, error) {
+	type inode struct {
+		size  int64
+		links uint64
+		seen  uint64
+	}
+	var size int64
+	linked := make(map[uint64]*inode)
+
+	err := iofs.WalkDir(rootDirFS{root}, dir, func(_ string, d iofs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, iofs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, iofs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Nlink <= 1 {
+			size += info.Size()
+			return nil
+		}
+		in, ok := linked[st.Ino]
+		if !ok {
+			in = &inode{size: info.Size(), links: uint64(st.Nlink)}
+			linked[st.Ino] = in
+		}
+		in.seen++
+		return nil
+	})
+	for _, in := range linked {
+		if in.seen >= in.links {
+			size += in.size
+		}
+	}
+	return size, errors.WrapIf(err, "server/filesystem: failed to walk directory")
+}
+
+// DirectorySize calculates the size of a directory and its descendants without
+// following symlinks.
+func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
+	clean, err := cleanRelative(dir)
+	if err != nil {
+		return 0, err
+	}
+	root, err := fs.openRootChecked(true)
 	if err != nil {
 		return 0, err
 	}
 
 	hardLinks := make(map[uint64]struct{})
-
 	var size atomic.Int64
-	err = fs.unixFS.WalkDirat(dirfd, name, func(dirfd int, name, _ string, d ufs.DirEntry, err error) error {
+
+	err = iofs.WalkDir(rootDirFS{root}, clean, func(_ string, d iofs.DirEntry, err error) error {
 		// Files can be removed while the walk is running, which is not an error.
-		if errors.Is(err, ufs.ErrNotExist) {
+		if errors.Is(err, iofs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "walkdirat err")
+			return errors.Wrap(err, "walkdir err")
 		}
 
 		// Only calculate the size of regular files.
@@ -236,33 +291,29 @@ func (fs *Filesystem) DirectorySize(root string) (int64, error) {
 			return nil
 		}
 
-		info, err := fs.unixFS.Lstatat(dirfd, name)
-		if errors.Is(err, ufs.ErrNotExist) {
+		info, err := d.Info()
+		if errors.Is(err, iofs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "lstatat err")
+			return errors.Wrap(err, "stat err")
 		}
 
-		sysFileInfo := info.Sys().(*unix.Stat_t)
-		if sysFileInfo.Nlink > 1 {
-			// Hard links have the same inode number
-			if _, seen := hardLinks[sysFileInfo.Ino]; seen {
-				// Don't add hard links size twice
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			if _, seen := hardLinks[st.Ino]; seen {
 				return nil
 			}
-			hardLinks[sysFileInfo.Ino] = struct{}{}
+			hardLinks[st.Ino] = struct{}{}
 		}
 
-		allocated := sysFileInfo.Blocks * 512
-		size.Add(max(info.Size(), allocated))
+		size.Add(fileDiskSize(info))
 		return nil
 	})
-	return size.Load(), errors.WrapIf(err, "server/filesystem: directorysize: failed to walk directory")
+	return size.Load(), errors.WrapIf(mapRootError(dir, err), "server/filesystem: directorysize: failed to walk directory")
 }
 
 func (fs *Filesystem) HasSpaceFor(size int64) error {
-	if !fs.unixFS.CanFit(size) {
+	if !fs.quota.CanFit(size) {
 		return newFilesystemError(ErrCodeDiskSpace, nil)
 	}
 	return nil
@@ -283,7 +334,7 @@ func (fs *Filesystem) reserveDisk(size int64) error {
 	if err := fs.HasSpaceFor(size); err != nil {
 		return err
 	}
-	fs.unixFS.Add(size)
+	fs.quota.Add(size)
 	fs.reserved += size
 	if fs.walking {
 		fs.walkReserved += size
@@ -309,7 +360,7 @@ func (fs *Filesystem) releaseDisk(reserved int64, used int64) {
 			fs.walkDirty = true
 		}
 	}
-	fs.unixFS.Add(used - reserved)
+	fs.quota.Add(used - reserved)
 }
 
 func (fs *Filesystem) adjustDisk(size int64) int64 {
@@ -323,5 +374,5 @@ func (fs *Filesystem) adjustDisk(size int64) int64 {
 	if fs.walking && size > 0 {
 		fs.walkDirty = true
 	}
-	return fs.unixFS.Add(size)
+	return fs.quota.Add(size)
 }

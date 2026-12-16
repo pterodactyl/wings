@@ -13,6 +13,7 @@ import (
 	"github.com/pterodactyl/wings/router/middleware"
 	"github.com/pterodactyl/wings/router/tokens"
 	"github.com/pterodactyl/wings/server/backup"
+	"github.com/pterodactyl/wings/server/filesystem"
 )
 
 // Handle a download request for a server backup.
@@ -97,6 +98,12 @@ func getDownloadFile(c *gin.Context) {
 	}
 	f, st, err := s.Filesystem().File(token.FilePath)
 	if err != nil {
+		if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+				"error": "The requested resource was not found on this server.",
+			})
+			return
+		}
 		middleware.CaptureAndAbort(c, err)
 		return
 	}

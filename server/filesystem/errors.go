@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"fmt"
+	"strings"
 
 	"emperror.dev/errors"
 )
@@ -14,8 +15,17 @@ const (
 	ErrCodeUnknownArchive ErrorCode = "E_UNKNFMT"
 	ErrCodePathResolution ErrorCode = "E_BADPATH"
 	ErrCodeDenylistFile   ErrorCode = "E_DENYLIST"
+	ErrCodeNotRegular     ErrorCode = "E_NOTREG"
 	ErrCodeUnknownError   ErrorCode = "E_UNKNOWN"
 	ErrNotExist           ErrorCode = "E_NOTEXIST"
+)
+
+var (
+	// ErrBadPathResolution is matched when a path resolves outside the server root.
+	ErrBadPathResolution = errors.New("bad path resolution")
+	// ErrNotRegular is matched when a file operation encounters a non-regular file
+	// such as a named pipe, socket, or device.
+	ErrNotRegular = errors.New("not a regular file")
 )
 
 type Error struct {
@@ -45,6 +55,18 @@ func (e *Error) Code() ErrorCode {
 	return e.code
 }
 
+// Is supports errors.Is matching against sentinel filesystem errors.
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrBadPathResolution:
+		return e.code == ErrCodePathResolution
+	case ErrNotRegular:
+		return e.code == ErrCodeNotRegular
+	default:
+		return false
+	}
+}
+
 // Returns a human-readable error string to identify the Error by.
 func (e *Error) Error() string {
 	switch e.code {
@@ -66,6 +88,8 @@ func (e *Error) Error() string {
 			r = "<empty>"
 		}
 		return fmt.Sprintf("filesystem: server path [%s] resolves to a location outside the server root: %s", e.path, r)
+	case ErrCodeNotRegular:
+		return fmt.Sprintf("filesystem: cannot perform action: [%s] is not a regular file", e.resolved)
 	case ErrNotExist:
 		return "filesystem: does not exist"
 	case ErrCodeUnknownError:
@@ -104,6 +128,24 @@ func IsErrorCode(err error, code ErrorCode) bool {
 // NewBadPathResolution returns a new BadPathResolution error.
 func NewBadPathResolution(path string, resolved string) error {
 	return errors.WithStackDepth(&Error{code: ErrCodePathResolution, path: path, resolved: resolved}, 1)
+}
+
+// mapRootError translates os.Root containment errors into a Filesystem
+// ErrCodePathResolution error so callers and HTTP middleware can identify them
+// consistently.
+func mapRootError(p string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "path escapes from parent") {
+		return errors.WithStackDepth(&Error{
+			code:     ErrCodePathResolution,
+			path:     p,
+			resolved: p,
+			err:      err,
+		}, 1)
+	}
+	return err
 }
 
 // wrapError wraps the provided error as a Filesystem error and attaches the

@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pterodactyl/wings/config"
-	"github.com/pterodactyl/wings/internal/ufs"
 )
 
 func NewFs() (*Filesystem, *rootFs) {
@@ -51,7 +50,7 @@ type rootFs struct {
 	root string
 }
 
-func getFileContent(file ufs.File) string {
+func getFileContent(file File) string {
 	var w bytes.Buffer
 	if _, err := bufio.NewReader(file).WriteTo(&w); err != nil {
 		panic(err)
@@ -83,7 +82,7 @@ func TestFilesystem_Openfile(t *testing.T) {
 	t.Run("returns not exist error when file does not exist", func(t *testing.T) {
 		t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
 		_, _, err := fs.File("foo/bar.txt")
-		require.ErrorIs(t, err, ufs.ErrNotExist)
+		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 
 	t.Run("returns file stat information", func(t *testing.T) {
@@ -113,7 +112,7 @@ func TestFilesystem_Touch(t *testing.T) {
 		reset(t)
 		fs.SetDiskLimit(10)
 
-		f, err := fs.Touch("quota.txt", ufs.O_RDWR|ufs.O_TRUNC)
+		f, err := fs.Touch("quota.txt", os.O_RDWR|os.O_TRUNC)
 		require.NoError(t, err)
 		defer f.Close()
 
@@ -133,7 +132,7 @@ func TestFilesystem_Touch(t *testing.T) {
 		reset(t)
 		fs.SetDiskLimit(10)
 
-		f, err := fs.Touch("quota.txt", ufs.O_RDWR|ufs.O_TRUNC)
+		f, err := fs.Touch("quota.txt", os.O_RDWR|os.O_TRUNC)
 		require.NoError(t, err)
 		defer f.Close()
 
@@ -154,7 +153,7 @@ func TestFilesystem_Touch(t *testing.T) {
 		require.NoError(t, fs.Write("quota.txt", r, r.Size(), 0o644))
 		assert.Equal(t, int64(10), fs.CachedUsage())
 
-		f, err := fs.Touch("quota.txt", ufs.O_RDWR|ufs.O_TRUNC)
+		f, err := fs.Touch("quota.txt", os.O_RDWR|os.O_TRUNC)
 		require.NoError(t, err)
 
 		n, err := f.WriteAt([]byte("1234"), 0)
@@ -169,9 +168,9 @@ func TestFilesystem_Touch(t *testing.T) {
 		reset(t)
 		const usage = int64(5 * 1024 * 1024)
 		fs.SetDiskLimit(10 * 1024 * 1024)
-		fs.unixFS.SetUsage(usage)
+		fs.quota.SetUsage(usage)
 
-		f, err := fs.Touch("quota.txt", ufs.O_RDWR|ufs.O_TRUNC)
+		f, err := fs.Touch("quota.txt", os.O_RDWR|os.O_TRUNC)
 		require.NoError(t, err)
 
 		n, err := f.WriteAt([]byte("x"), math.MaxInt64)
@@ -234,7 +233,7 @@ func TestFilesystem_Writefile(t *testing.T) {
 		reset(t)
 		r := bytes.NewReader([]byte("test file content"))
 		err := fs.Write("/some/../foo/../../test.txt", r, r.Size(), 0o644)
-		require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+		require.ErrorIs(t, err, ErrBadPathResolution)
 	})
 
 	t.Run("cannot write a file that exceeds the disk limits", func(t *testing.T) {
@@ -254,7 +253,7 @@ func TestFilesystem_Writefile(t *testing.T) {
 	t.Run("cannot write a file whose claimed size overflows the quota check", func(t *testing.T) {
 		reset(t)
 		fs.SetDiskLimit(1024)
-		fs.unixFS.SetUsage(1)
+		fs.quota.SetUsage(1)
 
 		r := bytes.NewReader([]byte("small body"))
 		err := fs.Write("overflow.txt", r, math.MaxInt64, 0o644)
@@ -311,7 +310,7 @@ func TestFilesystem_CreateDirectory(t *testing.T) {
 	t.Run("should not allow the creation of directories outside the root", func(t *testing.T) {
 		reset(t)
 		err := fs.CreateDirectory("test", "e/../../something")
-		require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+		require.ErrorIs(t, err, ErrBadPathResolution)
 	})
 
 	t.Run("should not increment the disk usage", func(t *testing.T) {
@@ -333,28 +332,28 @@ func TestFilesystem_Rename(t *testing.T) {
 	t.Run("returns an error if the target already exists", func(t *testing.T) {
 		setup(t)
 		require.NoError(t, rfs.CreateServerFileFromString("target.txt", "target content"))
-		require.ErrorIs(t, fs.Rename("source.txt", "target.txt"), ufs.ErrExist)
+		require.ErrorIs(t, fs.Rename("source.txt", "target.txt"), os.ErrExist)
 	})
 
 	t.Run("returns an error if the final destination is the root directory", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Rename("source.txt", "/"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Rename("source.txt", "/"), ErrBadPathResolution)
 	})
 
 	t.Run("returns an error if the source destination is the root directory", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Rename("/", "target.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Rename("/", "target.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("does not allow renaming to a location outside the root", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Rename("source.txt", "../target.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Rename("source.txt", "../target.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("does not allow renaming from a location outside the root", func(t *testing.T) {
 		setup(t)
 		require.NoError(t, rfs.CreateServerFileFromString("/../ext-source.txt", "target content"))
-		require.ErrorIs(t, fs.Rename("/../ext-source.txt", "target.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Rename("/../ext-source.txt", "target.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("allows a file to be renamed", func(t *testing.T) {
@@ -362,7 +361,7 @@ func TestFilesystem_Rename(t *testing.T) {
 		require.NoError(t, fs.Rename("source.txt", "target.txt"))
 
 		_, err := rfs.StatServerFile("source.txt")
-		assert.ErrorIs(t, err, ufs.ErrNotExist)
+		assert.ErrorIs(t, err, os.ErrNotExist)
 
 		st, err := rfs.StatServerFile("target.txt")
 		require.NoError(t, err)
@@ -376,7 +375,7 @@ func TestFilesystem_Rename(t *testing.T) {
 		require.NoError(t, fs.Rename("source_dir", "target_dir"))
 
 		_, err := rfs.StatServerFile("source_dir")
-		assert.ErrorIs(t, err, ufs.ErrNotExist)
+		assert.ErrorIs(t, err, os.ErrNotExist)
 
 		st, err := rfs.StatServerFile("target_dir")
 		require.NoError(t, err)
@@ -385,7 +384,7 @@ func TestFilesystem_Rename(t *testing.T) {
 
 	t.Run("returns an error if the source does not exist", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Rename("missing.txt", "target.txt"), ufs.ErrNotExist)
+		require.ErrorIs(t, fs.Rename("missing.txt", "target.txt"), os.ErrNotExist)
 	})
 
 	t.Run("creates directories if they are missing", func(t *testing.T) {
@@ -404,7 +403,7 @@ func TestFilesystem_Copy(t *testing.T) {
 
 	setup := func(t *testing.T) {
 		require.NoError(t, rfs.CreateServerFileFromString("source.txt", "text content"))
-		fs.unixFS.SetUsage(int64(utf8.RuneCountInString("test content")))
+		fs.quota.SetUsage(int64(utf8.RuneCountInString("test content")))
 		t.Cleanup(func() {
 			fs.SetDiskLimit(0)
 			_ = fs.TruncateRootDirectory()
@@ -413,13 +412,13 @@ func TestFilesystem_Copy(t *testing.T) {
 
 	t.Run("returns an error if the source does not exist", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Copy("foo.txt"), ufs.ErrNotExist)
+		require.ErrorIs(t, fs.Copy("foo.txt"), os.ErrNotExist)
 	})
 
 	t.Run("returns an error if the source is outside the root", func(t *testing.T) {
 		setup(t)
 		require.NoError(t, rfs.CreateServerFileFromString("/../ext-source.txt", "text content"))
-		require.ErrorIs(t, fs.Copy("../ext-source.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Copy("../ext-source.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("returns an error if the source directory is outside the root", func(t *testing.T) {
@@ -427,14 +426,14 @@ func TestFilesystem_Copy(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(rfs.root, "nested/in/dir"), 0o755))
 		require.NoError(t, rfs.CreateServerFileFromString("/../nested/in/dir/ext-source.txt", "external content"))
 
-		require.ErrorIs(t, fs.Copy("../nested/in/dir/ext-source.txt"), ufs.ErrBadPathResolution)
-		require.ErrorIs(t, fs.Copy("nested/in/../../../nested/in/dir/ext-source.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Copy("../nested/in/dir/ext-source.txt"), ErrBadPathResolution)
+		require.ErrorIs(t, fs.Copy("nested/in/../../../nested/in/dir/ext-source.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("returns an error if the source is a directory", func(t *testing.T) {
 		setup(t)
 		require.NoError(t, os.Mkdir(filepath.Join(rfs.root, "server/dir"), 0o755))
-		require.ErrorIs(t, fs.Copy("dir"), ufs.ErrNotExist)
+		require.ErrorIs(t, fs.Copy("dir"), os.ErrNotExist)
 	})
 
 	t.Run("returns an error if there is not space to copy the file", func(t *testing.T) {
@@ -490,19 +489,19 @@ func TestFilesystem_Delete(t *testing.T) {
 
 	setup := func(t *testing.T) {
 		require.NoError(t, rfs.CreateServerFileFromString("source.txt", "test content"))
-		fs.unixFS.SetUsage(int64(utf8.RuneCountInString("test content")))
+		fs.quota.SetUsage(int64(utf8.RuneCountInString("test content")))
 		t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
 	}
 
 	t.Run("does not delete files outside the root directory", func(t *testing.T) {
 		setup(t)
 		require.NoError(t, rfs.CreateServerFileFromString("/../ext-source.txt", "external content"))
-		require.ErrorIs(t, fs.Delete("../ext-source.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Delete("../ext-source.txt"), ErrBadPathResolution)
 	})
 
 	t.Run("does not allow the deletion of the root directory", func(t *testing.T) {
 		setup(t)
-		require.ErrorIs(t, fs.Delete("/"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Delete("/"), ErrBadPathResolution)
 	})
 
 	t.Run("does not return an error if the target does not exist", func(t *testing.T) {
@@ -517,7 +516,7 @@ func TestFilesystem_Delete(t *testing.T) {
 		setup(t)
 		require.NoError(t, fs.Delete("source.txt"))
 		_, err := rfs.StatServerFile("source.txt")
-		assert.ErrorIs(t, err, ufs.ErrNotExist)
+		assert.ErrorIs(t, err, os.ErrNotExist)
 		assert.Equal(t, int64(0), fs.CachedUsage())
 	})
 
@@ -532,13 +531,13 @@ func TestFilesystem_Delete(t *testing.T) {
 		for _, s := range sources {
 			require.NoError(t, rfs.CreateServerFileFromString(s, "test content"))
 		}
-		fs.unixFS.SetUsage(int64(utf8.RuneCountInString("test content") * 3))
+		fs.quota.SetUsage(int64(utf8.RuneCountInString("test content") * 3))
 
 		require.NoError(t, fs.Delete("foo"))
-		assert.Equal(t, int64(0), fs.unixFS.Usage())
+		assert.Equal(t, int64(0), fs.quota.Usage())
 		for _, s := range sources {
 			_, err := rfs.StatServerFile(s)
-			assert.ErrorIs(t, err, ufs.ErrNotExist)
+			assert.ErrorIs(t, err, os.ErrNotExist)
 		}
 	})
 
@@ -569,7 +568,7 @@ func TestFilesystem_Delete(t *testing.T) {
 		require.NoError(t, rfs.CreateServerFileFromString("/../foo/source.txt", "test content"))
 		require.NoError(t, os.Symlink(filepath.Join(rfs.root, "foo"), filepath.Join(rfs.root, "server/symlink")))
 
-		require.ErrorIs(t, fs.Delete("symlink/source.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Delete("symlink/source.txt"), ErrBadPathResolution)
 		_, err := os.Lstat(filepath.Join(rfs.root, "foo/source.txt"))
 		require.NoError(t, err)
 	})
@@ -579,6 +578,6 @@ func TestFilesystem_Delete(t *testing.T) {
 		require.NoError(t, os.Mkdir(filepath.Join(rfs.root, "foo2"), 0o755))
 		require.NoError(t, os.Symlink(filepath.Join(rfs.root, "foo2"), filepath.Join(rfs.root, "server/symlink")))
 
-		require.ErrorIs(t, fs.Delete("symlink/source.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Delete("symlink/source.txt"), ErrBadPathResolution)
 	})
 }

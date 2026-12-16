@@ -1,12 +1,12 @@
 package server
 
 import (
+	"os"
 	"runtime"
 
 	"emperror.dev/errors"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/pterodactyl/wings/internal/ufs"
 	"github.com/pterodactyl/wings/parser"
 )
 
@@ -31,14 +31,14 @@ func (s *Server) UpdateConfigurationFiles() {
 			}()
 
 			if f.Parser == parser.File {
-				if _, err := s.Filesystem().UnixFS().Stat(f.FileName); errors.Is(err, ufs.ErrNotExist) {
+				if _, err := s.Filesystem().StatInfo(f.FileName); errors.Is(err, os.ErrNotExist) {
 					s.Log().WithField("file_name", f.FileName).Debug("skipping text configuration file that does not exist yet")
 					return nil
 				}
 			}
 
 			// Writes to the file count against the server's disk limit.
-			file, err := s.Filesystem().Touch(f.FileName, ufs.O_RDWR|ufs.O_CREATE)
+			file, err := s.Filesystem().Touch(f.FileName, os.O_RDWR|os.O_CREATE)
 			if err != nil {
 				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to open file for configuration")
 				return nil

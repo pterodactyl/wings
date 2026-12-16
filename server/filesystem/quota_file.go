@@ -3,20 +3,30 @@ package filesystem
 import (
 	"io"
 	"math"
+	"os"
 	"sync"
-
-	"github.com/pterodactyl/wings/internal/ufs"
 )
 
+// File is an open file handle returned by Filesystem write operations.
+type File interface {
+	io.ReadWriteCloser
+	io.ReaderAt
+	io.WriterAt
+	io.Seeker
+	Stat() (os.FileInfo, error)
+	Truncate(size int64) error
+	Name() string
+}
+
 type quotaFile struct {
-	ufs.File
+	*os.File
 
 	fs   *Filesystem
 	mu   sync.Mutex
 	size int64
 }
 
-func newQuotaFile(fs *Filesystem, file ufs.File, size int64) ufs.File {
+func newQuotaFile(fs *Filesystem, file *os.File, size int64) *quotaFile {
 	return &quotaFile{File: file, fs: fs, size: size}
 }
 

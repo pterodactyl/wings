@@ -8,8 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/pterodactyl/wings/internal/ufs"
 )
 
 // Confirm symlinked files pointing outside the server root are blocked across
@@ -28,34 +26,34 @@ func TestFilesystem_Blocks_Symlinks(t *testing.T) {
 	t.Run("Writefile", func(t *testing.T) {
 		t.Run("cannot write to a file symlinked outside the root", func(t *testing.T) {
 			err := fs.Writefile("symlinked.txt", bytes.NewReader([]byte("testing")))
-			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write to a non-existent file symlinked outside the root", func(t *testing.T) {
 			err := fs.Writefile("symlinked_does_not_exist.txt", bytes.NewReader([]byte("testing")))
-			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write to chained symlinks with target that does not exist outside the root", func(t *testing.T) {
 			err := fs.Writefile("symlinked_does_not_exist2.txt", bytes.NewReader([]byte("testing")))
-			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write a file to a directory symlinked outside the root", func(t *testing.T) {
 			err := fs.Writefile("external_dir/foo.txt", bytes.NewReader([]byte("testing")))
-			require.ErrorIs(t, err, ufs.ErrNotDirectory)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 	})
 
 	t.Run("CreateDirectory", func(t *testing.T) {
 		t.Run("cannot create a directory outside the root", func(t *testing.T) {
 			err := fs.CreateDirectory("my_dir", "external_dir")
-			require.ErrorIs(t, err, ufs.ErrNotDirectory)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot create a nested directory outside the root", func(t *testing.T) {
 			err := fs.CreateDirectory("my/nested/dir", "external_dir/foo/bar")
-			require.ErrorIs(t, err, ufs.ErrNotDirectory)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 	})
 
@@ -81,20 +79,20 @@ func TestFilesystem_Blocks_Symlinks(t *testing.T) {
 
 			st, err := os.Lstat(filepath.Join(rfs.root, "server", "foo"))
 			require.NoError(t, err)
-			assert.NotZero(t, st.Mode()&ufs.ModeSymlink)
+			assert.NotZero(t, st.Mode()&os.ModeSymlink)
 
 			err = fs.Rename("my_file.txt", "foo/my_file.txt")
-			require.ErrorIs(t, err, ufs.ErrNotDirectory)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 
 			_, err = os.Lstat(filepath.Join(rfs.root, "malicious_dir", "my_file.txt"))
-			assert.ErrorIs(t, err, ufs.ErrNotExist)
+			assert.ErrorIs(t, err, os.ErrNotExist)
 		})
 	})
 
 	t.Run("Copy", func(t *testing.T) {
 		t.Run("cannot copy a file symlinked outside the directory root", func(t *testing.T) {
 			err := fs.Copy("foo.txt")
-			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
+			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 	})
 }

@@ -4,12 +4,12 @@ import (
 	"archive/tar"
 	"context"
 	"io"
-	"io/fs"
+	iofs "io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"emperror.dev/errors"
@@ -18,26 +18,25 @@ import (
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/internal/progress"
-	"github.com/pterodactyl/wings/internal/ufs"
 	"github.com/pterodactyl/wings/system"
 )
 
 const memory = 4 * 1024
 
 var pool = sync.Pool{
-	New: func() interface{} {
+	New: func() any {
 		b := make([]byte, memory)
 		return &b
 	},
 }
 
-// TarProgress .
+// TarProgress wraps a tar.Writer with optional progress tracking.
 type TarProgress struct {
 	*tar.Writer
 	p *progress.Progress
 }
 
-// NewTarProgress .
+// NewTarProgress returns a TarProgress writing through p when non-nil.
 func NewTarProgress(w *tar.Writer, p *progress.Progress) *TarProgress {
 	if p != nil {
 		p.Writer = w
@@ -48,7 +47,7 @@ func NewTarProgress(w *tar.Writer, p *progress.Progress) *TarProgress {
 	}
 }
 
-// Write .
+// Write implements io.Writer.
 func (p *TarProgress) Write(v []byte) (int, error) {
 	if p.p == nil {
 		return p.Writer.Write(v)
@@ -64,12 +63,10 @@ type Archive struct {
 	// from the archive.
 	Ignore string
 
-	// BaseDirectory .
+	// BaseDirectory is the directory inside the filesystem to archive.
 	BaseDirectory string
 
-	// Files specifies the files to archive, this takes priority over the Ignore
-	// option, if unspecified, all files in the BaseDirectory will be archived
-	// unless Ignore is set.
+	// Files specifies the files to archive; this takes priority over Ignore.
 	Files []string
 
 	// SkipDenylisted leaves files that match the server's file denylist out of
@@ -110,7 +107,7 @@ func (a *Archive) Create(ctx context.Context, dst string) error {
 	return f.Close()
 }
 
-type walkFunc func(dirfd int, name, relative string, d ufs.DirEntry) error
+type walkFunc func(root *os.Root, fullPath, relative string, d iofs.DirEntry) error
 
 // Stream streams the creation of the archive to the given writer.
 func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
@@ -118,9 +115,11 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 		return errors.New("filesystem: archive.Filesystem is unset")
 	}
 
-	// The base directory may come with a prefixed `/`, strip it to prevent
-	// problems.
 	a.BaseDirectory = strings.TrimPrefix(a.BaseDirectory, "/")
+	baseDir, err := cleanRelative(a.BaseDirectory)
+	if err != nil {
+		return err
+	}
 
 	if filesLen := len(a.Files); filesLen > 0 {
 		files := make([]string, filesLen)
@@ -134,20 +133,16 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 		a.Files = files
 	}
 
-	// If we're specifically looking for only certain files, or have requested
-	// that certain files be ignored we'll update the callback function to reflect
-	// that request. Ignore patterns are compiled before anything is written so that
-	// an invalid list does not leave an empty archive behind.
+	// Compile ignore patterns before writing anything so an invalid list does
+	// not leave an empty archive behind.
 	var callback walkFunc
 	if len(a.Files) == 0 && len(a.Ignore) > 0 {
 		i, err := compileIgnore(a.Ignore)
 		if err != nil {
 			return errors.WrapIf(err, "filesystem: unable to compile archive ignore patterns")
 		}
-		// Time each evaluation and abort if the patterns prove disproportionately
-		// expensive for this server's file tree.
 		budget := newIgnoreMatchBudget(ignorePatternCount(a.Ignore))
-		callback = a.callback(func(_ int, _, relative string, _ ufs.DirEntry) error {
+		callback = a.callback(baseDir, func(_ *os.Root, _, relative string, _ iofs.DirEntry) error {
 			start := time.Now()
 			skip := i.MatchesPath(relative)
 			if err := budget.track(time.Since(start)); err != nil {
@@ -159,21 +154,20 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 			return nil
 		})
 	} else if len(a.Files) > 0 {
-		callback = a.withFilesCallback()
+		callback = a.withFilesCallback(baseDir)
 	} else {
-		callback = a.callback()
+		callback = a.callback(baseDir)
 	}
 	if a.SkipDenylisted {
 		next := callback
-		callback = func(dirfd int, name, relative string, d ufs.DirEntry) error {
-			if a.Filesystem.IsIgnored(path.Join(a.BaseDirectory, relative)) != nil {
+		callback = func(root *os.Root, fullPath, relative string, d iofs.DirEntry) error {
+			if a.Filesystem.IsIgnored(fullPath) != nil {
 				return nil
 			}
-			return next(dirfd, name, relative, d)
+			return next(root, fullPath, relative, d)
 		}
 	}
 
-	// Choose which compression level to use based on the compression_level configuration option
 	var compressionLevel int
 	switch config.Get().System.Backups.CompressionLevel {
 	case "none":
@@ -184,39 +178,38 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 		compressionLevel = pgzip.BestSpeed
 	}
 
-	// Create a new gzip writer around the file.
 	gw, err := pgzip.NewWriterLevel(w, compressionLevel)
 	if err != nil {
 		return err
 	}
 	_ = gw.SetConcurrency(1<<20, 1)
 
-	// Create a new tar writer around the gzip writer.
 	tw := tar.NewWriter(gw)
-
 	a.w = NewTarProgress(tw, a.Progress)
 
-	fs := a.Filesystem.unixFS
-
-	// Open the base directory we were provided.
-	dirfd, name, closeFd, err := fs.SafePath(a.BaseDirectory)
-	defer closeFd()
+	root, err := a.Filesystem.openRoot()
 	if err != nil {
 		_ = tw.Close()
 		_ = gw.Close()
 		return err
 	}
 
-	// Recursively walk the base directory.
-	walkErr := fs.WalkDirat(dirfd, name, func(dirfd int, name, relative string, d ufs.DirEntry, err error) error {
+	walkErr := iofs.WalkDir(rootDirFS{root}, baseDir, func(fullPath string, d iofs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if errors.Is(err, iofs.ErrNotExist) {
+				return nil
+			}
+			return mapRootError(fullPath, err)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			return callback(dirfd, name, relative, d)
+			relative := fullPath
+			if baseDir != "." {
+				relative = strings.TrimPrefix(fullPath, baseDir+"/")
+			}
+			return callback(root, fullPath, relative, d)
 		}
 	})
 
@@ -231,35 +224,16 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	return gwErr
 }
 
-// Callback function used to determine if a given file should be included in the archive
-// being generated.
-func (a *Archive) callback(opts ...walkFunc) walkFunc {
-	// Get the base directory we need to strip when walking.
-	//
-	// This is important as when we are walking, the last part of the base directory
-	// is present on all the paths we walk.
-	var base string
-	if a.BaseDirectory != "" {
-		base = filepath.Base(a.BaseDirectory) + "/"
-	}
-	return func(dirfd int, name, relative string, d ufs.DirEntry) error {
+// callback determines whether a walked entry should be included in the archive.
+func (a *Archive) callback(baseDir string, opts ...walkFunc) walkFunc {
+	return func(root *os.Root, fullPath, relative string, d iofs.DirEntry) error {
 		// Skip directories because we are walking them recursively.
-		if d.IsDir() {
+		if d.IsDir() || fullPath == baseDir {
 			return nil
 		}
 
-		// If base isn't empty, strip it from the relative path. This fixes an
-		// issue when creating an archive starting from a nested directory.
-		//
-		// See https://github.com/pterodactyl/panel/issues/5030 for more details.
-		if base != "" {
-			relative = strings.TrimPrefix(relative, base)
-		}
-
-		// Call the additional options passed to this callback function. If any of them return
-		// a non-nil error we will exit immediately.
 		for _, opt := range opts {
-			if err := opt(dirfd, name, relative, d); err != nil {
+			if err := opt(root, fullPath, relative, d); err != nil {
 				if errors.Is(err, SkipThis) {
 					return nil
 				}
@@ -267,94 +241,71 @@ func (a *Archive) callback(opts ...walkFunc) walkFunc {
 			}
 		}
 
-		// Add the file to the archive, if it is nested in a directory,
-		// the directory will be automatically "created" in the archive.
-		return a.addToArchive(dirfd, name, relative, d)
+		return a.addToArchive(root, fullPath, relative, d)
 	}
 }
 
 var SkipThis = errors.New("skip this")
 
-// Pushes only files defined in the Files key to the final archive.
-func (a *Archive) withFilesCallback() walkFunc {
-	return a.callback(func(_ int, _, relative string, _ ufs.DirEntry) error {
+// withFilesCallback pushes only files defined in a.Files to the archive.
+func (a *Archive) withFilesCallback(baseDir string) walkFunc {
+	return a.callback(baseDir, func(_ *os.Root, _, relative string, _ iofs.DirEntry) error {
 		for _, f := range a.Files {
-			// Allow exact file matches, otherwise check if file is within a parent directory.
-			//
-			// The slashes are added in the prefix checks to prevent partial name matches from being
-			// included in the archive.
 			if f != relative && !strings.HasPrefix(strings.TrimSuffix(relative, "/")+"/", strings.TrimSuffix(f, "/")+"/") {
 				continue
 			}
-
-			// Once we have a match return a nil value here so that the loop stops and the
-			// call to this function will correctly include the file in the archive. If there
-			// are no matches we'll never make it to this line, and the final error returned
-			// will be the ufs.SkipDir error.
 			return nil
 		}
-
 		return SkipThis
 	})
 }
 
-// Adds a given file path to the final archive being created.
-func (a *Archive) addToArchive(dirfd int, name, relative string, entry ufs.DirEntry) error {
+// addToArchive adds a single file or symlink entry to the archive.
+func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry iofs.DirEntry) error {
 	s, err := entry.Info()
 	if err != nil {
-		if errors.Is(err, ufs.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return errors.WrapIff(err, "failed executing os.Lstat on '%s'", name)
+		return errors.WrapIff(err, "failed executing Lstat on '%s'", fullPath)
 	}
 
 	// Skip socket files as they are unsupported by archive/tar.
-	// Error will come from tar#FileInfoHeader: "archive/tar: sockets not supported"
-	if s.Mode()&fs.ModeSocket != 0 {
+	if s.Mode()&iofs.ModeSocket != 0 {
 		return nil
 	}
 
-	// Resolve the symlink target if the file is a symlink.
 	var target string
-	if s.Mode()&fs.ModeSymlink != 0 {
-		// Read the target of the symlink. If there are any errors we will dump them out to
-		// the logs, but we're not going to stop the backup. There are far too many cases of
-		// symlinks causing all sorts of unnecessary pain in this process. Sucks to suck if
-		// it doesn't work.
-		target, err = a.Filesystem.unixFS.Readlinkat(dirfd, name)
+	if s.Mode()&iofs.ModeSymlink != 0 {
+		target, err = root.Readlink(fullPath)
 		if err != nil {
-			// Ignore the not exist errors specifically, since there is nothing important about that.
-			if !errors.Is(err, ufs.ErrNotExist) {
-				log.WithField("name", name).WithField("readlink_err", err.Error()).Warn("failed reading symlink for target path; skipping...")
+			if !errors.Is(err, os.ErrNotExist) {
+				log.WithField("name", fullPath).WithField("readlink_err", err.Error()).Warn("failed reading symlink for target path; skipping...")
 			}
 			return nil
 		}
 	}
 
-	// Get the tar FileInfoHeader in order to add the file to the archive.
 	header, err := tar.FileInfoHeader(s, filepath.ToSlash(target))
 	if err != nil {
-		return errors.WrapIff(err, "failed to get tar#FileInfoHeader for '%s'", name)
+		return errors.WrapIff(err, "failed to get tar#FileInfoHeader for '%s'", fullPath)
 	}
 	header.Name = relative
 
-	// Write the tar FileInfoHeader to the archive.
 	if err := a.w.WriteHeader(header); err != nil {
-		return errors.WrapIff(err, "failed to write tar#FileInfoHeader for '%s'", name)
+		return errors.WrapIff(err, "failed to write tar#FileInfoHeader for '%s'", fullPath)
 	}
 
-	// If the size of the file is less than 1 (most likely for symlinks), skip writing the file.
-	if header.Size < 1 {
+	// If the size of the file is less than 1 (or not a regular file, e.g. symlink/fifo), skip copying body.
+	if header.Size < 1 || !s.Mode().IsRegular() {
 		return nil
 	}
 
-	// Reuse a fixed-size buffer from the pool to avoid per-file allocations.
 	bp := pool.Get().(*[]byte)
 	defer pool.Put(bp)
 	buf := *bp
 
-	// Open the file.
-	f, err := a.Filesystem.unixFS.OpenFileat(dirfd, name, ufs.O_RDONLY, 0)
+	f, err := root.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -363,7 +314,10 @@ func (a *Archive) addToArchive(dirfd int, name, relative string, entry ufs.DirEn
 	}
 	defer f.Close()
 
-	// Copy the file's contents to the archive using our buffer.
+	if fst, serr := f.Stat(); serr != nil || !fst.Mode().IsRegular() {
+		return nil
+	}
+
 	if _, err := io.CopyBuffer(a.w, io.LimitReader(f, header.Size), buf); err != nil {
 		return errors.WrapIff(err, "failed to copy '%s' to archive", header.Name)
 	}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"reflect"
 	"strconv"
 	"strings"
@@ -17,8 +18,15 @@ import (
 	"gopkg.in/ini.v1"
 
 	"github.com/pterodactyl/wings/config"
-	"github.com/pterodactyl/wings/internal/ufs"
 )
+
+// ConfigFile is the file handle interface required by ConfigurationFile.Parse.
+type ConfigFile interface {
+	io.ReadWriteSeeker
+	Stat() (fs.FileInfo, error)
+	Truncate(size int64) error
+	Name() string
+}
 
 // The file parsing options that are available for a server configuration file.
 const (
@@ -306,7 +314,7 @@ func newTemplatableConfig(c *config.Configuration) templatableConfig {
 
 // Parse parses a given configuration file and updates all the values within
 // as defined in the API response from the Panel.
-func (f *ConfigurationFile) Parse(file ufs.File) error {
+func (f *ConfigurationFile) Parse(file ConfigFile) error {
 	// Refuse to parse files larger than the cap. Every parser below buffers the
 	// whole file in memory, and the contents are untrusted server-owned input, so
 	// this guards the daemon against being OOM'd by an oversized config. The
@@ -343,7 +351,7 @@ func (f *ConfigurationFile) Parse(file ufs.File) error {
 }
 
 // Parses an xml file.
-func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
+func (f *ConfigurationFile) parseXmlFile(file ConfigFile) error {
 	doc := etree.NewDocument()
 	if _, err := doc.ReadFrom(io.LimitReader(file, maxConfigFileSize)); err != nil {
 		return err
@@ -427,7 +435,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 // Parses an ini file.
-func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
+func (f *ConfigurationFile) parseIniFile(file ConfigFile) error {
 	cfg, err := ini.Load(io.NopCloser(io.LimitReader(file, maxConfigFileSize)))
 	if err != nil {
 		return err
@@ -495,7 +503,7 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 
 // Parses a json file updating any matching key/value pairs while preserving
 // existing key order.
-func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
+func (f *ConfigurationFile) parseJsonFile(file ConfigFile) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
@@ -519,7 +527,7 @@ func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
 
 // Parses a yaml file and updates any matching key/value pairs while preserving
 // comments, formatting, and key order wherever possible.
-func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
+func (f *ConfigurationFile) parseYamlFile(file ConfigFile) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
@@ -536,7 +544,7 @@ func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
 }
 
 // Parses a TOML file and updates matching key/value pairs.
-func (f *ConfigurationFile) parseTomlFile(file ufs.File) error {
+func (f *ConfigurationFile) parseTomlFile(file ConfigFile) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
@@ -613,7 +621,7 @@ func normalizeNumbers(v any) any {
 }
 
 // Parses a text file using basic prefix find-and-replace.
-func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
+func (f *ConfigurationFile) parseTextFile(file ConfigFile) error {
 	b := bytes.NewBuffer(nil)
 	s := bufio.NewScanner(io.LimitReader(file, maxConfigFileSize))
 	s.Buffer(make([]byte, 0, 64*1024), maxTextScanTokenSize)
@@ -644,7 +652,7 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 }
 
 // parsePropertiesFile parses a properties file and updates the values within it.
-func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
+func (f *ConfigurationFile) parsePropertiesFile(file ConfigFile) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
@@ -705,7 +713,7 @@ type sizeChecker interface {
 
 // rewrite replaces the contents of file with data. The file is left unchanged if
 // data is too large, or would not fit in the disk space the file may use.
-func rewrite(file ufs.File, data []byte) error {
+func rewrite(file ConfigFile, data []byte) error {
 	if len(data) > maxConfigFileSize {
 		return errors.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
 	}
