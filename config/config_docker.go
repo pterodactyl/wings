@@ -4,13 +4,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"maps"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/distribution/reference"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/registry"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/registry"
 )
 
 type dockerNetworkInterfaces struct {
@@ -43,6 +44,18 @@ type DockerNetworkConfiguration struct {
 	EnableICC  bool                    `default:"true" yaml:"enable_icc"`
 	NetworkMTU int64                   `default:"1500" yaml:"network_mtu"`
 	Interfaces dockerNetworkInterfaces `yaml:"interfaces"`
+}
+
+// DnsAddrs parses the configured DNS server addresses into netip.Addr values
+// for Moby HostConfig.DNS.
+func (n DockerNetworkConfiguration) DnsAddrs() []netip.Addr {
+	addrs := make([]netip.Addr, 0, len(n.Dns))
+	for _, s := range n.Dns {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
 }
 
 // DockerConfiguration defines the docker configuration used by the daemon when

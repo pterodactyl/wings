@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	dockerclient "github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -76,7 +76,7 @@ func newInstallerTestProcess(t *testing.T, fake *fakeInstallerDocker) *Installat
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 
-	c, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(strings.Replace(srv.URL, "http://", "tcp://", 1)))
+	c, err := dockerclient.New(dockerclient.WithHost(strings.Replace(srv.URL, "http://", "tcp://", 1)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 

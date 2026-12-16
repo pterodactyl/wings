@@ -2,20 +2,22 @@ package environment
 
 import (
 	"context"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"
 )
 
 var dockerClient = sync.OnceValues(func() (*client.Client, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, errors.Wrap(err, "environment/docker: could not create client")
 	}
@@ -31,14 +33,13 @@ func Docker() (*client.Client, error) {
 
 // ConfigureDocker configures the required network for the docker environment.
 func ConfigureDocker(ctx context.Context) error {
-	// Ensure the required docker network exists on the system.
 	cli, err := Docker()
 	if err != nil {
 		return err
 	}
 
 	nw := config.Get().Docker.Network
-	resource, err := cli.NetworkInspect(ctx, nw.Name, network.InspectOptions{})
+	inspect, err := cli.NetworkInspect(ctx, nw.Name, client.NetworkInspectOptions{})
 	if err != nil {
 		if !cerrdefs.IsNotFound(err) {
 			return err
@@ -48,7 +49,12 @@ func ConfigureDocker(ctx context.Context) error {
 		if err := createDockerNetwork(ctx, cli); err != nil {
 			return err
 		}
+		inspect, err = cli.NetworkInspect(ctx, nw.Name, client.NetworkInspectOptions{})
+		if err != nil {
+			return err
+		}
 	}
+	resource := inspect.Network
 
 	config.Update(func(c *config.Configuration) {
 		c.Docker.Network.Driver = resource.Driver
@@ -56,9 +62,7 @@ func ConfigureDocker(ctx context.Context) error {
 		case "host":
 			c.Docker.Network.Interface = "127.0.0.1"
 			c.Docker.Network.ISPN = false
-		case "overlay":
-			fallthrough
-		case "weavemesh":
+		case "overlay", "weavemesh":
 			c.Docker.Network.Interface = ""
 			c.Docker.Network.ISPN = true
 		default:
@@ -68,22 +72,49 @@ func ConfigureDocker(ctx context.Context) error {
 	return nil
 }
 
+func ipamConfig(subnet, gateway string) (network.IPAMConfig, error) {
+	var cfg network.IPAMConfig
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(subnet))
+	if err != nil {
+		return cfg, errors.Wrapf(err, "invalid subnet %q", subnet)
+	}
+	cfg.Subnet = prefix
+	if gw := strings.TrimSpace(gateway); gw != "" {
+		addr, err := netip.ParseAddr(gw)
+		if err != nil {
+			return cfg, errors.Wrapf(err, "invalid gateway %q", gateway)
+		}
+		cfg.Gateway = addr
+	}
+	return cfg, nil
+}
+
 // Creates a new network on the machine if one does not exist already.
 func createDockerNetwork(ctx context.Context, cli *client.Client) error {
 	nw := config.Get().Docker.Network
 	enableIPv6 := true
-	_, err := cli.NetworkCreate(ctx, nw.Name, network.CreateOptions{
+	var ipamConfigs []network.IPAMConfig
+	if nw.Interfaces.V4.Subnet != "" {
+		cfg, err := ipamConfig(nw.Interfaces.V4.Subnet, nw.Interfaces.V4.Gateway)
+		if err != nil {
+			return err
+		}
+		ipamConfigs = append(ipamConfigs, cfg)
+	}
+	if nw.Interfaces.V6.Subnet != "" {
+		cfg, err := ipamConfig(nw.Interfaces.V6.Subnet, nw.Interfaces.V6.Gateway)
+		if err != nil {
+			return err
+		}
+		ipamConfigs = append(ipamConfigs, cfg)
+	}
+
+	_, err := cli.NetworkCreate(ctx, nw.Name, client.NetworkCreateOptions{
 		Driver:     nw.Driver,
 		EnableIPv6: &enableIPv6,
 		Internal:   nw.IsInternal,
 		IPAM: &network.IPAM{
-			Config: []network.IPAMConfig{{
-				Subnet:  nw.Interfaces.V4.Subnet,
-				Gateway: nw.Interfaces.V4.Gateway,
-			}, {
-				Subnet:  nw.Interfaces.V6.Subnet,
-				Gateway: nw.Interfaces.V6.Gateway,
-			}},
+			Config: ipamConfigs,
 		},
 		Options: map[string]string{
 			"encryption": "false",

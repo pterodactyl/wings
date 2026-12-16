@@ -10,7 +10,7 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"
 )
@@ -108,11 +108,11 @@ func SetCpuBurst(ctx context.Context, cli *client.Client, containerID string, qu
 	if !cfg.Enabled || quota <= 0 {
 		return
 	}
-	c, err := cli.ContainerInspect(ctx, containerID)
-	if err != nil || c.State == nil {
+	res, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	if err != nil || res.Container.State == nil {
 		return
 	}
-	writeCpuBurst(log.WithField("container_id", containerID), c.State.Pid, cpuBurstMicroseconds(quota, cfg.Percent))
+	writeCpuBurst(log.WithField("container_id", containerID), res.Container.State.Pid, cpuBurstMicroseconds(quota, cfg.Percent))
 }
 
 // applyCpuBurst applies the configured CFS burst to the environment's container

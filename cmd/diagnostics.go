@@ -15,10 +15,8 @@ import (
 	"time"
 
 	"github.com/apex/log"
-	"github.com/docker/docker/api/types"
-	dockersystem "github.com/docker/docker/api/types/system"
-	"github.com/docker/docker/pkg/parsers/kernel"
-	"github.com/docker/docker/pkg/parsers/operatingsystem"
+	dockersystem "github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 
 	"github.com/pterodactyl/wings/config"
@@ -98,11 +96,11 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 	if dockerErr == nil {
 		fmt.Fprintln(output, "              Docker:", dockerVersion.Version)
 	}
-	if v, err := kernel.GetKernelVersion(); err == nil {
+	if v, err := system.KernelVersion(); err == nil {
 		fmt.Fprintln(output, "              Kernel:", v)
 	}
-	if os, err := operatingsystem.GetOperatingSystem(); err == nil {
-		fmt.Fprintln(output, "                  OS:", os)
+	if osName, err := system.OperatingSystem(); err == nil {
+		fmt.Fprintln(output, "                  OS:", osName)
 	}
 
 	printHeader(output, "Wings Configuration")
@@ -216,20 +214,20 @@ func writeConfiguration(w io.Writer) *config.Configuration {
 	return cfg
 }
 
-func getDockerInfo() (types.Version, dockersystem.Info, error) {
-	client, err := environment.Docker()
+func getDockerInfo() (client.ServerVersionResult, dockersystem.Info, error) {
+	cli, err := environment.Docker()
 	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
-	dockerVersion, err := client.ServerVersion(context.Background())
+	dockerVersion, err := cli.ServerVersion(context.Background(), client.ServerVersionOptions{})
 	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
-	dockerInfo, err := client.Info(context.Background())
+	dockerInfo, err := cli.Info(context.Background(), client.InfoOptions{})
 	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
-	return dockerVersion, dockerInfo, nil
+	return dockerVersion, dockerInfo.Info, nil
 }
 
 func uploadToHastebin(hbUrl, content string) (string, error) {

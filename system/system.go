@@ -5,10 +5,8 @@ import (
 	"runtime"
 
 	"github.com/acobaugh/osrelease"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/system"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/parsers/kernel"
+	dockersystem "github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/client"
 )
 
 type Information struct {
@@ -56,7 +54,7 @@ type System struct {
 }
 
 func GetSystemInformation() (*Information, error) {
-	k, err := kernel.GetKernelVersion()
+	k, err := KernelVersion()
 	if err != nil {
 		return nil, err
 	}
@@ -71,13 +69,13 @@ func GetSystemInformation() (*Information, error) {
 		return nil, err
 	}
 
-	var os string
+	var osName string
 	if release["PRETTY_NAME"] != "" {
-		os = release["PRETTY_NAME"]
+		osName = release["PRETTY_NAME"]
 	} else if release["NAME"] != "" {
-		os = release["NAME"]
+		osName = release["NAME"]
 	} else {
-		os = info.OperatingSystem
+		osName = info.OperatingSystem
 	}
 
 	var filesystem string
@@ -115,30 +113,29 @@ func GetSystemInformation() (*Information, error) {
 			Architecture:  runtime.GOARCH,
 			CPUThreads:    runtime.NumCPU(),
 			MemoryBytes:   info.MemTotal,
-			KernelVersion: k.String(),
-			OS:            os,
+			KernelVersion: k,
+			OS:            osName,
 			OSType:        runtime.GOOS,
 		},
 	}, nil
 }
 
-func GetDockerInfo(ctx context.Context) (types.Version, system.Info, error) {
-	// TODO: find a way to re-use the client from the docker environment.
-	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+func GetDockerInfo(ctx context.Context) (client.ServerVersionResult, dockersystem.Info, error) {
+	c, err := client.New(client.FromEnv)
 	if err != nil {
-		return types.Version{}, system.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
 	defer c.Close()
 
-	dockerVersion, err := c.ServerVersion(ctx)
+	dockerVersion, err := c.ServerVersion(ctx, client.ServerVersionOptions{})
 	if err != nil {
-		return types.Version{}, system.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
 
-	dockerInfo, err := c.Info(ctx)
+	dockerInfo, err := c.Info(ctx, client.InfoOptions{})
 	if err != nil {
-		return types.Version{}, system.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
 
-	return dockerVersion, dockerInfo, nil
+	return dockerVersion, dockerInfo.Info, nil
 }
