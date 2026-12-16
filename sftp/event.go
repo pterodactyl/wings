@@ -1,17 +1,27 @@
 package sftp
 
 import (
+	"sync"
+	"time"
+
 	"emperror.dev/errors"
 	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
+	"github.com/pterodactyl/wings/server"
 )
+
+const maxDedupEntries = 4096
 
 type eventHandler struct {
 	ip     string
 	user   string
 	server string
+
+	mu           sync.Mutex
+	recentMinute string
+	recentWrites map[string]struct{}
 }
 
 type FileAction struct {
@@ -25,9 +35,35 @@ type FileAction struct {
 	Target string
 }
 
+// isDuplicateWrite reports whether this session has already recorded the same
+// file write or create action during the current minute window.
+func (eh *eventHandler) isDuplicateWrite(e models.Event, fa FileAction) bool {
+	if fa.Target != "" || (e != server.ActivitySftpWrite && e != server.ActivitySftpCreate) {
+		return false
+	}
+	minute := time.Now().UTC().Format("2006-01-02T15:04")
+	key := string(e) + "\x00" + fa.Entity
+
+	eh.mu.Lock()
+	defer eh.mu.Unlock()
+	if eh.recentWrites == nil || eh.recentMinute != minute || len(eh.recentWrites) >= maxDedupEntries {
+		eh.recentWrites = make(map[string]struct{})
+		eh.recentMinute = minute
+	}
+	if _, ok := eh.recentWrites[key]; ok {
+		return true
+	}
+	eh.recentWrites[key] = struct{}{}
+	return false
+}
+
 // Log parses a SFTP specific file activity event and then passes it off to be stored
 // in the normal activity database.
 func (eh *eventHandler) Log(e models.Event, fa FileAction) error {
+	if eh.isDuplicateWrite(e, fa) {
+		return nil
+	}
+
 	metadata := map[string]interface{}{
 		"files": []string{fa.Entity},
 	}
@@ -44,8 +80,12 @@ func (eh *eventHandler) Log(e models.Event, fa FileAction) error {
 		IP:       eh.ip,
 	}
 
-	if tx := database.Instance().Create(a.SetUser(eh.user)); tx.Error != nil {
+	db := database.Instance()
+	if tx := db.Create(a.SetUser(eh.user)); tx.Error != nil {
 		return errors.WithStack(tx.Error)
+	}
+	if models.ShouldPruneServerActivity(eh.server) {
+		_, _ = models.PruneServerActivity(db, eh.server, models.MaxStoredActivityPerServer)
 	}
 	return nil
 }

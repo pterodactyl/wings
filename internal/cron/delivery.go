@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"net/http"
+	"slices"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -99,22 +100,96 @@ func deleteActivity(ctx context.Context, ids []int) error {
 	return nil
 }
 
-// pruneActivity deletes the oldest stored activity once there is more than max.
-func pruneActivity(ctx context.Context, max int64) error {
+// pruneActivity enforces per-server and global limits on stored activity so
+// that a high volume of events from one server does not evict unsent events
+// belonging to other servers.
+func pruneActivity(ctx context.Context, maxTotal int64) error {
+	return pruneActivityWithLimits(ctx, min(models.MaxStoredActivityPerServer, maxTotal), maxTotal)
+}
+
+func pruneActivityWithLimits(ctx context.Context, maxPerServer int64, maxTotal int64) error {
 	db := database.Instance().WithContext(ctx)
-	var count int64
-	if tx := db.Model(&models.Activity{}).Count(&count); tx.Error != nil {
+
+	type serverCount struct {
+		Server string
+		Count  int64
+	}
+	var counts []serverCount
+	if tx := db.Model(&models.Activity{}).
+		Select("server, COUNT(*) as count").
+		Group("server").
+		Scan(&counts); tx.Error != nil {
 		return errors.WithStack(tx.Error)
 	}
-	if count <= max {
+	if len(counts) == 0 {
 		return nil
 	}
-	excess := count - max
-	oldest := db.Model(&models.Activity{}).Select("id").Order("id ASC").Limit(int(excess))
-	if tx := db.Where("id IN (?)", oldest).Delete(&models.Activity{}); tx.Error != nil {
-		return errors.WithStack(tx.Error)
+
+	// Start with each server capped at maxPerServer.
+	targets := make([]int64, len(counts))
+	var total int64
+	for i, sc := range counts {
+		t := sc.Count
+		if maxPerServer > 0 && t > maxPerServer {
+			t = maxPerServer
+		}
+		targets[i] = t
+		total += t
 	}
-	log.WithField("subsystem", "cron").WithField("deleted", excess).
-		Warn("deleted the oldest stored activity events because too many are waiting to be sent")
+
+	// If the combined total still exceeds maxTotal, lower only the largest
+	// servers down to a shared ceiling (water-filling) so quieter servers keep
+	// their unsent rows.
+	if maxTotal >= 0 && total > maxTotal {
+		order := make([]int, len(targets))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			if targets[a] < targets[b] {
+				return -1
+			}
+			if targets[a] > targets[b] {
+				return 1
+			}
+			return 0
+		})
+
+		remaining := maxTotal
+		for pos, idx := range order {
+			left := int64(len(order) - pos)
+			share := remaining / left
+			if targets[idx] <= share {
+				remaining -= targets[idx]
+				continue
+			}
+			rem := remaining % left
+			for j := pos; j < len(order); j++ {
+				capVal := share
+				if int64(j-pos) < rem {
+					capVal++
+				}
+				targets[order[j]] = capVal
+			}
+			break
+		}
+	}
+
+	var deleted int64
+	for i, sc := range counts {
+		if sc.Count <= targets[i] {
+			continue
+		}
+		n, err := models.PruneServerActivity(db, sc.Server, targets[i])
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		deleted += n
+	}
+
+	if deleted > 0 {
+		log.WithField("subsystem", "cron").WithField("deleted", deleted).
+			Warn("deleted the oldest stored activity events because too many are waiting to be sent")
+	}
 	return nil
 }

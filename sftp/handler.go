@@ -356,6 +356,16 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	return sftp.ErrSSHFxOk
 }
 
+type dirListerAt struct {
+	ListerAt
+	slot *openFile
+}
+
+func (l dirListerAt) Close() error {
+	l.slot.close()
+	return nil
+}
+
 // Filelist is the handler for SFTP filesystem list calls. This will handle calls to list the contents of
 // a directory as well as perform file/folder stat calls.
 func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
@@ -365,8 +375,13 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 
 	switch request.Method {
 	case "List":
+		slot := h.openFile()
+		if slot == nil {
+			return nil, sftp.ErrSSHFxFailure
+		}
 		entries, err := h.fs.ReadDirStat(request.Filepath)
 		if err != nil {
+			slot.close()
 			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
 			return nil, sftp.ErrSSHFxFailure
 		}
@@ -380,7 +395,7 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 				visible = append(visible, e)
 			}
 		}
-		return ListerAt(visible), nil
+		return dirListerAt{ListerAt: ListerAt(visible), slot: slot}, nil
 	case "Stat":
 		st, err := h.fs.Stat(request.Filepath)
 		if err != nil {

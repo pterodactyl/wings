@@ -3,11 +3,13 @@ package sftp
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,4 +265,141 @@ func TestPerUserLimitUsesAuthenticatedAccount(t *testing.T) {
 		t.Cleanup(func() { _ = third.Close() })
 		require.True(t, closedWithin(third, 3*time.Second), "a third connection for the same account should be closed")
 	}
+}
+
+func TestSFTPConnectionClosesAfterAccessRevoked(t *testing.T) {
+	setSessionTestConfig(t)
+
+	srv, err := server.New(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.Sftp().CancelAll() })
+
+	manager := server.NewEmptyManager(nil)
+	manager.Add(srv)
+	c := &SFTPServer{manager: manager}
+	client := dialSessionHarness(t, startSessionHarness(t, c, srv.ID()))
+
+	sess, err := client.NewSession()
+	require.NoError(t, err)
+	require.NoError(t, sess.RequestSubsystem("sftp"))
+
+	// Revoke access for the authenticated user.
+	srv.Sftp().Cancel("3f1c2a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b")
+
+	done := make(chan struct{})
+	go func() {
+		_ = client.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected SSH connection to close after access was revoked")
+	}
+
+	_, err = client.NewSession()
+	require.Error(t, err, "expected new session on revoked connection to fail")
+}
+
+func TestSFTPChannelClosesAfterSessionError(t *testing.T) {
+	setSessionTestConfig(t)
+
+	srv, err := server.New(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.Sftp().CancelAll() })
+
+	manager := server.NewEmptyManager(nil)
+	manager.Add(srv)
+	c := &SFTPServer{manager: manager}
+	client := dialSessionHarness(t, startSessionHarness(t, c, srv.ID()))
+
+	ch, reqs, err := client.OpenChannel("session", nil)
+	require.NoError(t, err)
+	go ssh.DiscardRequests(reqs)
+
+	// Request sftp subsystem.
+	var payload []byte
+	payload = binary.BigEndian.AppendUint32(payload, uint32(len("sftp")))
+	payload = append(payload, "sftp"...)
+	ok, err := ch.SendRequest("subsystem", true, payload)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Send a zero-length packet so the SFTP server exits with a non-EOF error.
+	_, err = ch.Write([]byte{0, 0, 0, 0})
+	require.NoError(t, err)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.Copy(io.Discard, ch)
+		readDone <- rerr
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected server to close the channel when session ends with an error")
+	}
+	_ = ch.Close()
+}
+
+func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
+	setSessionTestConfig(t)
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file.txt"), []byte("data"), 0o644))
+	fsys, err := filesystem.New(root, 0, nil)
+	require.NoError(t, err)
+
+	srv, err := server.New(nil)
+	require.NoError(t, err)
+	h := &Handler{
+		server:      srv,
+		fs:          fsys,
+		permissions: []string{"*"},
+		events:      &eventHandler{},
+		logger:      log.WithField("subsystem", "sftp"),
+	}
+
+	var handles []io.Closer
+	t.Cleanup(func() {
+		for _, l := range handles {
+			_ = l.Close()
+		}
+	})
+
+	for i := 0; i < maxOpenFiles*2; i++ {
+		l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
+		if err != nil {
+			break
+		}
+		c, ok := l.(io.Closer)
+		require.True(t, ok, "directory lister should implement io.Closer")
+		handles = append(handles, c)
+	}
+	require.Len(t, handles, maxOpenFiles)
+
+	require.NoError(t, handles[0].Close())
+	l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
+	require.NoError(t, err, "closing a directory handle should free a slot")
+	handles[0] = l.(io.Closer)
+}
+
+func TestTruncateLogValue(t *testing.T) {
+	short := "user.12345678"
+	require.Equal(t, short, truncateLogValue(short, maxLoggedUsernameLen))
+
+	long := strings.Repeat("a", 200)
+	got := truncateLogValue(long, maxLoggedUsernameLen)
+	require.LessOrEqual(t, len(got), maxLoggedUsernameLen+3)
+	require.True(t, strings.HasSuffix(got, "..."))
+}
+
+func TestEventHandlerDeduplicatesRepeatedWrites(t *testing.T) {
+	eh := &eventHandler{ip: "127.0.0.1", user: "u1", server: "s1"}
+
+	require.False(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/a.txt"}))
+	require.True(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/a.txt"}))
+	require.False(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/b.txt"}))
+	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
+	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
 }

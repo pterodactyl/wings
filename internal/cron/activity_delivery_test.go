@@ -245,6 +245,35 @@ func TestStoredActivityIsLimited(t *testing.T) {
 	assert.Equal(t, 19, newest.ID-oldest.ID)
 }
 
+// High activity volume on one server does not evict older unsent events
+// belonging to another server.
+func TestActivityPruningPreservesOtherServers(t *testing.T) {
+	setupDatabase(t)
+
+	otherServer := "11111111-1111-4111-8111-111111111111"
+	for i := 0; i < 10; i++ {
+		a := (&models.Activity{
+			Server:    otherServer,
+			Event:     "server:console.command",
+			Metadata:  models.ActivityMeta{"command": "say keep"},
+			IP:        validIP,
+			Timestamp: time.Now(),
+		}).SetUser(testUserUuid)
+		require.NoError(t, database.Instance().Create(a).Error)
+	}
+	insertMany(t, 100, "server:sftp.write", models.ActivityMeta{"files": []string{"/a.txt"}})
+
+	require.NoError(t, pruneActivityWithLimits(context.Background(), 40, 30))
+
+	var otherCount int64
+	require.NoError(t, database.Instance().Model(&models.Activity{}).Where("server = ?", otherServer).Count(&otherCount).Error)
+	assert.Equal(t, int64(10), otherCount)
+
+	var busyCount int64
+	require.NoError(t, database.Instance().Model(&models.Activity{}).Where("server = ?", testServerUuid).Count(&busyCount).Error)
+	assert.Equal(t, int64(20), busyCount)
+}
+
 func insertMany(t *testing.T, n int, event models.Event, meta models.ActivityMeta) {
 	t.Helper()
 	batch := make([]models.Activity, 0, n)

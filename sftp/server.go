@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -14,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -58,6 +59,27 @@ var defaultLimits = connectionLimits{
 	maxPerUser:       32,
 }
 
+const (
+	// maxChannelsPerConnection limits the number of concurrently open SSH
+	// channels permitted on a single authenticated SFTP connection.
+	maxChannelsPerConnection = 4
+	// maxLoggedUsernameLen bounds the username string written to logs.
+	maxLoggedUsernameLen = 64
+	// maxUsernameLen rejects unreasonably long SFTP usernames before validation.
+	maxUsernameLen = 256
+)
+
+func truncateLogValue(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	n := maxLen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
 //goland:noinspection GoNameStartsWithPackageName
 type SFTPServer struct {
 	manager  *server.Manager
@@ -68,13 +90,14 @@ type SFTPServer struct {
 	// once, or zero for no limit.
 	MaxConnections int
 
-	limits   connectionLimits
-	pending  connectionCounter
-	sessions connectionCounter
+	limits          connectionLimits
+	pending         connectionCounter
+	sessions        connectionCounter
 	// Dropped connections are logged separately for each reason, so that one
 	// reason does not hide the other.
-	droppedPending droppedLog
-	droppedUser    droppedLog
+	droppedPending  droppedLog
+	droppedUser     droppedLog
+	failedHandshake droppedLog
 }
 
 // connectionCounter counts open connections in total and by a key, such as the
@@ -131,6 +154,20 @@ func (d *droppedLog) log(message string, key string) {
 	d.last = time.Now()
 	d.mu.Unlock()
 	log.WithField("key", key).WithField("dropped", count).Warn("sftp: " + message)
+}
+
+func (d *droppedLog) logDebug(message string, key string) {
+	d.mu.Lock()
+	d.count++
+	if time.Since(d.last) < time.Second*10 {
+		d.mu.Unlock()
+		return
+	}
+	count := d.count
+	d.count = 0
+	d.last = time.Now()
+	d.mu.Unlock()
+	log.WithField("key", key).WithField("count", count).Debug("sftp: " + message)
 }
 
 // connectionKey returns the key used to limit connections from the address. All
@@ -279,7 +316,7 @@ func (c *SFTPServer) serve(listener net.Listener, conf *ssh.ServerConfig) error 
 			sconn, chans, reqs, err := handshake(conn, conf, c.limits.handshakeTimeout)
 			c.pending.release(key)
 			if err != nil {
-				log.WithField("error", err).WithField("ip", conn.RemoteAddr().String()).Error("sftp: failed to accept inbound connection")
+				c.failedHandshake.logDebug("handshake failed", key)
 				return
 			}
 			user := sessionKey(sconn)
@@ -315,7 +352,7 @@ func handshake(conn net.Conn, config *ssh.ServerConfig, timeout time.Duration) (
 	}
 	sconn, chans, reqs, err := ssh.NewServerConn(conn, config)
 	if err != nil {
-		return nil, nil, nil, errors.WithStack(err)
+		return nil, nil, nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = sconn.Close()
@@ -340,7 +377,45 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 	defer sconn.Close()
 	go ssh.DiscardRequests(reqs)
 
+	var connCtx context.Context
+	connDone := make(chan struct{})
+	defer close(connDone)
+
+	if c.manager != nil && sconn.Permissions != nil {
+		srvUUID := sconn.Permissions.Extensions["uuid"]
+		userUUID := sconn.Permissions.Extensions["user"]
+		if userUUID != "" {
+			if srv, ok := c.manager.Get(srvUUID); ok {
+				var authAt time.Time
+				if raw := sconn.Permissions.Extensions["auth_at"]; raw != "" {
+					if ns, err := strconv.ParseInt(raw, 10, 64); err == nil {
+						authAt = time.Unix(0, ns)
+					}
+				}
+				var allowed bool
+				connCtx, allowed = srv.Sftp().ContextSince(userUUID, authAt)
+				if !allowed {
+					return nil
+				}
+				go func() {
+					select {
+					case <-connCtx.Done():
+						srv.Log().WithField("user", truncateLogValue(sconn.User(), maxLoggedUsernameLen)).Warn("sftp: terminating active connection")
+						_ = sconn.Close()
+					case <-connDone:
+					}
+				}()
+			}
+		}
+	}
+
+	var activeChannels atomic.Int32
 	for ch := range chans {
+		if connCtx != nil && connCtx.Err() != nil {
+			_ = ch.Reject(ssh.Prohibited, "access revoked")
+			return nil
+		}
+
 		// If its not a session channel we just move on because its not something we
 		// know how to handle at this point.
 		if ch.ChannelType() != "session" {
@@ -354,8 +429,15 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 			continue
 		}
 
+		if activeChannels.Add(1) > maxChannelsPerConnection {
+			activeChannels.Add(-1)
+			_ = ch.Reject(ssh.ResourceShortage, "too many open channels")
+			continue
+		}
+
 		channel, requests, err := ch.Accept()
 		if err != nil {
+			activeChannels.Add(-1)
 			continue
 		}
 
@@ -369,7 +451,9 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 			}
 		}(requests)
 
-		if err := c.Handle(sconn, srv, channel); err != nil {
+		err = c.handleSession(connCtx, sconn, srv, channel)
+		activeChannels.Add(-1)
+		if err != nil {
 			return err
 		}
 	}
@@ -380,13 +464,26 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 // Handle spins up a SFTP server instance for the authenticated user's server allowing
 // them access to the underlying filesystem.
 func (c *SFTPServer) Handle(conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {
+	return c.handleSession(nil, conn, srv, channel)
+}
+
+func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {
+	defer channel.Close()
+
 	handler, err := NewHandler(conn, srv)
 	if err != nil {
 		return errors.WithStackIf(err)
 	}
 
-	ctx := srv.Sftp().Context(handler.User())
+	if ctx == nil {
+		ctx = srv.Sftp().Context(handler.User())
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	rs := sftp.NewRequestServer(channel, handler.Handlers())
+	defer rs.Close()
 
 	// Close the session when access is revoked, and stop waiting for that once
 	// the session ends on its own.
@@ -395,15 +492,13 @@ func (c *SFTPServer) Handle(conn *ssh.ServerConn, srv *server.Server, channel ss
 	go func() {
 		select {
 		case <-ctx.Done():
-			srv.Log().WithField("user", conn.User()).Warn("sftp: terminating active session")
+			srv.Log().WithField("user", truncateLogValue(conn.User(), maxLoggedUsernameLen)).Warn("sftp: terminating active session")
 			_ = rs.Close()
 		case <-done:
 		}
 	}()
 
-	if err := rs.Serve(); err == io.EOF {
-		_ = rs.Close()
-	}
+	_ = rs.Serve()
 
 	return nil
 }
@@ -444,10 +539,11 @@ func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.Sftp
 		ClientVersion: conn.ClientVersion(),
 	}
 
-	logger := log.WithFields(log.Fields{"subsystem": "sftp", "method": request.Type, "username": request.User, "ip": request.IP})
+	authAt := time.Now()
+	logger := log.WithFields(log.Fields{"subsystem": "sftp", "method": request.Type, "username": truncateLogValue(request.User, maxLoggedUsernameLen), "ip": request.IP})
 	logger.Debug("validating credentials for SFTP connection")
 
-	if !validUsernameRegexp.MatchString(request.User) {
+	if len(request.User) > maxUsernameLen || !validUsernameRegexp.MatchString(request.User) {
 		logger.Warn("failed to validate user credentials (invalid format)")
 		return nil, &remote.SftpInvalidCredentialsError{}
 	}
@@ -469,6 +565,7 @@ func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.Sftp
 			"uuid":        resp.Server,
 			"user":        resp.User,
 			"permissions": strings.Join(resp.Permissions, ","),
+			"auth_at":     strconv.FormatInt(authAt.UnixNano(), 10),
 		},
 	}
 

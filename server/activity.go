@@ -57,10 +57,15 @@ func (s *Server) SaveActivity(a RequestActivity, event models.Event, metadata mo
 	ctx, cancel := context.WithTimeout(s.Context(), time.Second*3)
 	go func() {
 		defer cancel()
-		if tx := database.Instance().WithContext(ctx).Create(a.Event(event, metadata)); tx.Error != nil {
+		db := database.Instance().WithContext(ctx)
+		if tx := db.Create(a.Event(event, metadata)); tx.Error != nil {
 			s.Log().WithField("error", errors.WithStack(tx.Error)).
 				WithField("event", event).
 				Error("activity: failed to save event")
+			return
+		}
+		if models.ShouldPruneServerActivity(s.ID()) {
+			_, _ = models.PruneServerActivity(db, s.ID(), models.MaxStoredActivityPerServer)
 		}
 	}()
 }
