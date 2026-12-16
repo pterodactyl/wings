@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -194,5 +195,98 @@ func TestUploadRespectsDiskLimit(t *testing.T) {
 	require.GreaterOrEqual(t, status, http.StatusBadRequest)
 
 	_, err := os.Stat(filepath.Join(u.root, "uploads", "big.bin"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestUploadEnforcesPartLimit(t *testing.T) {
+	u := newUploadTest(t, 10, 0)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for i := 0; i <= maxUploadParts; i++ {
+		part, err := mw.CreateFormFile("files", fmt.Sprintf("f%d.txt", i))
+		require.NoError(t, err)
+		_, err = part.Write([]byte("x"))
+		require.NoError(t, err)
+	}
+	require.NoError(t, mw.Close())
+
+	req, err := http.NewRequest(http.MethodPost, u.url+"/upload/file?directory=/uploads&token="+u.token(t), &body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = res.Body.Close()
+	require.Equal(t, http.StatusBadRequest, res.StatusCode)
+}
+
+func TestUploadStopsWhenUserIsDeauthorizedMidStream(t *testing.T) {
+	u := newUploadTest(t, 10, 0)
+
+	// Issue a token with IssuedAt at +1s so it is after wingsBootTime, then wait
+	// past IssuedAt before revoking so DenyForServer covers this token.
+	issuedAt := time.Now().Add(time.Second)
+	payload := tokens.UploadPayload{
+		Payload: jwt.Payload{
+			IssuedAt:       jwt.NumericDate(issuedAt),
+			ExpirationTime: jwt.NumericDate(issuedAt.Add(time.Minute * 15)),
+		},
+		Scoped:     tokens.Scoped{Scope: string(tokens.FileUpload)},
+		ServerUuid: uploadTestServerUuid,
+		UserUuid:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		UniqueId:   uuid.NewString(),
+	}
+	signed, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	require.NoError(t, err)
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	firstWritten := make(chan struct{})
+	revokeDone := make(chan struct{})
+
+	go func() {
+		defer pw.Close()
+		p1, err := mw.CreateFormFile("files", "first.txt")
+		if err != nil {
+			return
+		}
+		_, _ = p1.Write([]byte("hello"))
+		close(firstWritten)
+		<-revokeDone
+		p2, err := mw.CreateFormFile("files", "second.txt")
+		if err != nil {
+			return
+		}
+		_, _ = p2.Write([]byte("world"))
+		_ = mw.Close()
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, u.url+"/upload/file?directory=/uploads&token="+string(signed), pr)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resCh := make(chan int, 1)
+	go func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			resCh <- 0
+			return
+		}
+		_ = res.Body.Close()
+		resCh <- res.StatusCode
+	}()
+
+	<-firstWritten
+	if d := time.Until(issuedAt.Add(100 * time.Millisecond)); d > 0 {
+		time.Sleep(d)
+	}
+	tokens.DenyForServer(uploadTestServerUuid, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+	close(revokeDone)
+
+	status := <-resCh
+	if status != 0 {
+		require.Equal(t, http.StatusForbidden, status)
+	}
+	_, err = os.Stat(filepath.Join(u.root, "uploads", "second.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }

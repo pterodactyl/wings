@@ -119,7 +119,12 @@ func postServerRestoreBackup(c *gin.Context) {
 		}
 	}
 
-	s.SetRestoring(true)
+	if !s.StartRestoring() {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "A backup restore, installation, or transfer is already in progress for this server.",
+		})
+		return
+	}
 	hasError := true
 	defer func() {
 		if !hasError {

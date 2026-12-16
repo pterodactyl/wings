@@ -146,10 +146,26 @@ func (s *Server) IsInstalling() bool {
 }
 
 func (s *Server) SetInstalling(state bool) {
+	s.stateMu.Lock()
 	s.installing.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
+}
+
+// StartInstalling marks the server as installing, returning false if an
+// installation, restore, or transfer is already in progress.
+func (s *Server) StartInstalling() bool {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.transferring.Load() || s.restoring.Load() {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.installing.Store(true)
+	s.stateMu.Unlock()
+	s.Sftp().CancelAll()
+	return true
 }
 
 func (s *Server) IsTransferring() bool {
@@ -157,7 +173,9 @@ func (s *Server) IsTransferring() bool {
 }
 
 func (s *Server) SetTransferring(state bool) {
+	s.stateMu.Lock()
 	s.transferring.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
@@ -166,9 +184,13 @@ func (s *Server) SetTransferring(state bool) {
 // StartTransferring marks the server as being transferred, returning false if
 // it already is, or if it is being installed or restored.
 func (s *Server) StartTransferring() bool {
-	if s.IsInstalling() || s.IsRestoring() || !s.transferring.SwapIf(true) {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.restoring.Load() || s.transferring.Load() {
+		s.stateMu.Unlock()
 		return false
 	}
+	s.transferring.Store(true)
+	s.stateMu.Unlock()
 	s.Sftp().CancelAll()
 	return true
 }
@@ -178,10 +200,26 @@ func (s *Server) IsRestoring() bool {
 }
 
 func (s *Server) SetRestoring(state bool) {
+	s.stateMu.Lock()
 	s.restoring.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
+}
+
+// StartRestoring marks the server as restoring, returning false if a restore,
+// installation, or transfer is already in progress.
+func (s *Server) StartRestoring() bool {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.transferring.Load() || s.restoring.Load() {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.restoring.Store(true)
+	s.stateMu.Unlock()
+	s.Sftp().CancelAll()
+	return true
 }
 
 func (s *Server) IsInProtectedState() bool {

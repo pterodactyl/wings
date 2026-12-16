@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -619,6 +620,54 @@ func postServerChmodFile(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+const (
+	// maxUploadParts caps the number of multipart parts processed in a single upload request.
+	maxUploadParts = 1000
+	// maxUploadDuration caps how long a single upload request may remain open.
+	maxUploadDuration = time.Hour
+	// maxUploadBatchMultiplier bounds total bytes across all parts in one upload request.
+	maxUploadBatchMultiplier = 10
+)
+
+var (
+	errUploadTooLarge     = errors.New("router: uploaded file is larger than the upload limit")
+	errUploadUnauthorized = errors.New("router: upload authorization is no longer valid")
+)
+
+func uploadAuthorized(token *tokens.UploadPayload, s *server.Server) bool {
+	if token.Denylisted() || s.IsSuspended() || s.IsInProtectedState() || s.Context().Err() != nil {
+		return false
+	}
+	if token.ExpirationTime != nil && time.Now().After(token.ExpirationTime.Time) {
+		return false
+	}
+	return true
+}
+
+type uploadCheckingReader struct {
+	r     io.Reader
+	token *tokens.UploadPayload
+	s     *server.Server
+	rem   *int64
+}
+
+func (u *uploadCheckingReader) Read(p []byte) (int, error) {
+	if !uploadAuthorized(u.token, u.s) {
+		return 0, errUploadUnauthorized
+	}
+	n, err := u.r.Read(p)
+	if n > 0 && u.rem != nil {
+		*u.rem -= int64(n)
+		if *u.rem < 0 {
+			return n, errUploadTooLarge
+		}
+	}
+	if err == nil && !uploadAuthorized(u.token, u.s) {
+		return n, errUploadUnauthorized
+	}
+	return n, err
+}
+
 func postServerUploadFiles(c *gin.Context) {
 	manager := middleware.ExtractManager(c)
 
@@ -629,13 +678,21 @@ func postServerUploadFiles(c *gin.Context) {
 	}
 
 	s, ok := manager.Get(token.ServerUuid)
-	if !ok || token.Denylisted() || !token.IsUniqueRequest() || !token.HasScope(tokens.FileUpload) {
+	if !ok || !uploadAuthorized(&token, s) || !token.IsUniqueRequest() || !token.HasScope(tokens.FileUpload) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
 		return
 	}
+
+	// Bound the upload lifetime to the token expiration (capped by maxUploadDuration).
 	middleware.ClearDeadlines(c)
+	deadline := time.Now().Add(maxUploadDuration)
+	if token.ExpirationTime != nil && token.ExpirationTime.Before(deadline) {
+		deadline = token.ExpirationTime.Time
+	}
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(deadline)
 
 	// Read the files one part at a time and write each straight to the server's
 	// disk.
@@ -651,8 +708,26 @@ func postServerUploadFiles(c *gin.Context) {
 
 	maxFileSize := config.Get().Api.UploadLimit
 	maxFileSizeBytes := maxFileSize * 1024 * 1024
-	var found bool
+	var remainingTotal *int64
+	if maxFileSizeBytes > 0 {
+		total := maxFileSizeBytes * maxUploadBatchMultiplier
+		if total/maxUploadBatchMultiplier != maxFileSizeBytes {
+			total = maxFileSizeBytes
+		}
+		remainingTotal = &total
+	}
+
+	var (
+		found bool
+		parts int
+	)
 	for {
+		if !uploadAuthorized(&token, s) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error": "Upload authorization is no longer valid.",
+			})
+			return
+		}
 		part, err := reader.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
@@ -663,13 +738,32 @@ func postServerUploadFiles(c *gin.Context) {
 			})
 			return
 		}
+		parts++
+		if parts > maxUploadParts {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error": "Too many files were included in a single upload request.",
+			})
+			return
+		}
 		if part.FormName() != "files" || part.FileName() == "" {
 			continue
 		}
 		found = true
 
 		name := part.FileName()
-		if err := handleFileUpload(filepath.Join(directory, name), s, part, maxFileSizeBytes); err != nil {
+		checked := &uploadCheckingReader{
+			r:     part,
+			token: &token,
+			s:     s,
+			rem:   remainingTotal,
+		}
+		if err := handleFileUpload(filepath.Join(directory, name), s, checked, maxFileSizeBytes); err != nil {
+			if errors.Is(err, errUploadUnauthorized) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "Upload authorization is no longer valid.",
+				})
+				return
+			}
 			if errors.Is(err, errUploadTooLarge) {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 					"error": "File " + name + " is larger than the maximum file upload size of " + strconv.FormatInt(maxFileSize, 10) + " MB.",
@@ -692,8 +786,6 @@ func postServerUploadFiles(c *gin.Context) {
 	}
 }
 
-var errUploadTooLarge = errors.New("router: uploaded file is larger than the upload limit")
-
 // handleFileUpload writes an uploaded file to p, refusing it if it is larger
 // than limit bytes.
 func handleFileUpload(p string, s *server.Server, r io.Reader, limit int64) error {
@@ -703,6 +795,7 @@ func handleFileUpload(p string, s *server.Server, r io.Reader, limit int64) erro
 
 	n, err := s.Filesystem().WriteFrom(p, io.LimitReader(r, limit+1))
 	if err != nil {
+		_ = s.Filesystem().Delete(p)
 		return err
 	}
 	if n > limit {
