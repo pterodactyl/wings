@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/stretchr/testify/require"
 )
 

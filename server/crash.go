@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
 )
@@ -60,7 +58,7 @@ func (s *Server) handleServerCrash() error {
 
 	exitCode, oomKilled, err := s.Environment.ExitState()
 	if err != nil {
-		return errors.Wrap(err, "failed to get exit state for server process")
+		return fmt.Errorf("failed to get exit state for server process: %w", err)
 	}
 
 	// If the system is not configured to detect a clean exit code as a crash, and the
@@ -88,5 +86,8 @@ func (s *Server) handleServerCrash() error {
 
 	s.crasher.SetLastCrash(time.Now())
 
-	return errors.Wrap(s.HandlePowerAction(PowerActionStart), "failed to start server after crash detection")
+	if err := s.HandlePowerAction(PowerActionStart); err != nil {
+		return fmt.Errorf("failed to start server after crash detection: %w", err)
+	}
+	return nil
 }

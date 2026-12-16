@@ -2,7 +2,7 @@ package router
 
 import (
 	"context"
-	stderrors "errors"
+	"errors"
 	"log/slog"
 	"mime"
 	"net"
@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -76,7 +75,7 @@ func postServerBackup(c *gin.Context) {
 
 	go func(b backup.BackupInterface, s *server.Server, logger *slog.Logger) {
 		if err := s.Backup(b); err != nil {
-			logger.Error("router: failed to generate server backup", "error", errors.WithStackIf(err))
+			logger.Error("router: failed to generate server backup", "error", err)
 		}
 	}(adapter, s, logger)
 
@@ -179,7 +178,7 @@ func postServerRestoreBackup(c *gin.Context) {
 	res, err := httpClient.Do(req)
 	if err != nil {
 		var downloadErr backupDownloadError
-		if stderrors.As(err, &downloadErr) {
+		if errors.As(err, &downloadErr) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": downloadErr.Error()})
 			return
 		}
@@ -203,7 +202,7 @@ func postServerRestoreBackup(c *gin.Context) {
 	go func(s *server.Server, uuid string, logger *slog.Logger) {
 		logger.Info("starting restoration process for server backup using S3 driver")
 		if err := s.RestoreBackup(backup.NewS3(client, uuid, ""), res.Body, data.TruncateDirectory); err != nil {
-			logger.Error("failed to restore remote S3 backup to server", "error", errors.WithStack(err))
+			logger.Error("failed to restore remote S3 backup to server", "error", err)
 		}
 		s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from S3 backup.")
 		s.Events().Publish(server.BackupRestoreCompletedEvent, "")

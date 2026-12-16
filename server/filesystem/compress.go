@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/klauspost/compress/zip"
 	"github.com/mholt/archives"
 )

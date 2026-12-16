@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/tar"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -9,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/pterodactyl/wings/environment"
@@ -65,7 +66,7 @@ func (s *Server) getServerwideIgnoredFiles() (string, error) {
 		return "", nil
 	}
 	if err := filesystem.ValidateIgnore(string(b)); err != nil {
-		return "", errors.WrapIf(err, "backup: invalid .pteroignore file")
+		return "", fmt.Errorf("backup: invalid .pteroignore file: %w", err)
 	}
 	return string(b), nil
 }
@@ -99,7 +100,7 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 			"file_size":     0,
 		})
 
-		return errors.WrapIf(err, "backup: error while generating server backup")
+		return fmt.Errorf("backup: error while generating server backup: %w", err)
 	}
 
 	// Try to notify the panel about the status of this backup. If for some reason this request
@@ -153,7 +154,7 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 	if s.Environment.State() != environment.ProcessOfflineState {
 		if err = s.Environment.WaitForStop(s.Context(), 2*time.Minute, false); err != nil {
 			if !cerrdefs.IsNotFound(err) {
-				return errors.WrapIf(err, "server/backup: restore: failed to wait for container stop")
+				return fmt.Errorf("server/backup: restore: failed to wait for container stop: %w", err)
 			}
 		}
 	}
@@ -161,7 +162,7 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 	if truncate {
 		s.Log().Info("deleting server files before restoring backup")
 		if err = s.Filesystem().TruncateRootDirectory(); err != nil {
-			return errors.WrapIf(err, "server/backup: restore: failed to delete server files")
+			return fmt.Errorf("server/backup: restore: failed to delete server files: %w", err)
 		}
 	}
 
@@ -174,7 +175,7 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 		return s.restoreEntry(file, info, r)
 	})
 
-	return errors.WithStackIf(err)
+	return err
 }
 
 // restoreEntry restores a single entry of a backup archive.

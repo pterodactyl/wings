@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
@@ -191,7 +191,7 @@ func (e *Environment) ExitState() (uint32, bool, error) {
 		if cerrdefs.IsNotFound(err) {
 			return 1, false, nil
 		}
-		return 0, false, errors.WrapIf(err, "environment/docker: failed to inspect container")
+		return 0, false, fmt.Errorf("environment/docker: failed to inspect container: %w", err)
 	}
 	if c.State == nil {
 		return 1, false, nil

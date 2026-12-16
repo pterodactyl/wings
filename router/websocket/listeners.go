@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 
@@ -31,7 +29,7 @@ func (h *Handler) registerListenerEvents(ctx context.Context) {
 		if err := h.listenForServerEvents(ctx); err != nil {
 			h.Logger().Warn("error while processing server event; closing websocket connection")
 			if err := h.Connection.Close(); err != nil {
-				h.Logger().Error("error closing websocket connection", "error", errors.WithStack(err))
+				h.Logger().Error("error closing websocket connection", "error", err)
 			}
 		}
 	}()
@@ -149,7 +147,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	// got canceled or because we ran into an error. If the "err" variable is nil
 	// we can assume the parent was canceled and need not perform any actions.
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 
 	return nil

@@ -4,8 +4,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-
-	"emperror.dev/errors"
 )
 
 // Checks if the given file or path is in the server's file denylist. If so, an Error
@@ -25,7 +23,7 @@ func (fs *Filesystem) IsIgnored(paths ...string) error {
 			cleaned += "/"
 		}
 		if fs.denylist.MatchesPath(cleaned) {
-			return errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: p})
+			return &Error{code: ErrCodeDenylistFile, path: p, resolved: p}
 		}
 	}
 	return nil

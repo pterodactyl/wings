@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 type RequestErrors struct {

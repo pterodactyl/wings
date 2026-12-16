@@ -1,6 +1,7 @@
 package filesystem
 
 import (
+	"fmt"
 	iofs "io/fs"
 	"log/slog"
 	"os"
@@ -9,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 type SpaceCheckingOpts struct {
@@ -259,7 +260,10 @@ func (fs *Filesystem) freedByDirectory(root *os.Root, dir string) (int64, error)
 			size += in.size
 		}
 	}
-	return size, errors.WrapIf(err, "server/filesystem: failed to walk directory")
+	if err != nil {
+		return size, fmt.Errorf("server/filesystem: failed to walk directory: %w", err)
+	}
+	return size, nil
 }
 
 // DirectorySize calculates the size of a directory and its descendants without
@@ -283,7 +287,7 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "walkdir err")
+			return fmt.Errorf("walkdir err: %w", err)
 		}
 
 		// Only calculate the size of regular files.
@@ -296,7 +300,7 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 			return nil
 		}
 		if err != nil {
-			return errors.Wrap(err, "stat err")
+			return fmt.Errorf("stat err: %w", err)
 		}
 
 		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
@@ -309,7 +313,10 @@ func (fs *Filesystem) DirectorySize(dir string) (int64, error) {
 		size.Add(fileDiskSize(info))
 		return nil
 	})
-	return size.Load(), errors.WrapIf(mapRootError(dir, err), "server/filesystem: directorysize: failed to walk directory")
+	if err = mapRootError(dir, err); err != nil {
+		return size.Load(), fmt.Errorf("server/filesystem: directorysize: failed to walk directory: %w", err)
+	}
+	return size.Load(), nil
 }
 
 func (fs *Filesystem) HasSpaceFor(size int64) error {

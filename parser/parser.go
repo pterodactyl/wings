@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -11,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/beevik/etree"
 	"github.com/magiconair/properties"
 	"github.com/pelletier/go-toml/v2"
@@ -194,7 +195,7 @@ func (f *ConfigurationFile) UnmarshalJSON(data []byte) error {
 	}
 	for _, key := range []string{"file", "parser", "replace"} {
 		if m[key] == nil {
-			return errors.Errorf("parser: configuration file is missing the %q field", key)
+			return fmt.Errorf("parser: configuration file is missing the %q field", key)
 		}
 	}
 
@@ -322,7 +323,7 @@ func (f *ConfigurationFile) Parse(file ConfigFile) error {
 	if info, err := file.Stat(); err != nil {
 		return err
 	} else if info.Size() > maxConfigFileSize {
-		return errors.Errorf("parser: refusing to parse configuration file %q: size %d exceeds limit of %d bytes", file.Name(), info.Size(), maxConfigFileSize)
+		return fmt.Errorf("parser: refusing to parse configuration file %q: size %d exceeds limit of %d bytes", file.Name(), info.Size(), maxConfigFileSize)
 	}
 
 	if mb, err := json.Marshal(newTemplatableConfig(config.Get())); err != nil {
@@ -359,7 +360,7 @@ func (f *ConfigurationFile) parseXmlFile(file ConfigFile) error {
 	// The server still boots with the file as it is, the same as for files over
 	// the size limit.
 	if depth := xmlDepth(doc.Root()); depth > maxXMLDepth {
-		return errors.Errorf("parser: refusing to parse configuration file %q: element nesting depth %d exceeds limit of %d", file.Name(), depth, maxXMLDepth)
+		return fmt.Errorf("parser: refusing to parse configuration file %q: element nesting depth %d exceeds limit of %d", file.Name(), depth, maxXMLDepth)
 	}
 
 	if doc.Root() == nil {
@@ -380,7 +381,7 @@ func (f *ConfigurationFile) parseXmlFile(file ConfigFile) error {
 		path := "./" + strings.ReplaceAll(replacement.Match, ".", "/")
 		compiledPath, err := etree.CompilePath(path)
 		if err != nil {
-			return errors.Wrap(err, "parser: invalid xml match path")
+			return fmt.Errorf("parser: invalid xml match path: %w", err)
 		}
 
 		if !strings.Contains(path, "*") {
@@ -389,7 +390,7 @@ func (f *ConfigurationFile) parseXmlFile(file ConfigFile) error {
 			for _, tag := range parts[1:] {
 				tagPath, err := etree.CompilePath(tag)
 				if err != nil {
-					return errors.Wrap(err, "parser: invalid xml element path")
+					return fmt.Errorf("parser: invalid xml element path: %w", err)
 				}
 				if e := element.FindElementPath(tagPath); e == nil {
 					element = element.CreateElement(tag)
@@ -641,11 +642,11 @@ func (f *ConfigurationFile) parseTextFile(file ConfigFile) error {
 		}
 		b.WriteByte('\n')
 		if b.Len() > maxConfigFileSize {
-			return errors.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
+			return fmt.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
 		}
 	}
 	if err := s.Err(); err != nil {
-		return errors.Wrap(err, "parser: failed to scan text file for configuration update")
+		return fmt.Errorf("parser: failed to scan text file for configuration update: %w", err)
 	}
 
 	return rewrite(file, b.Bytes())
@@ -669,19 +670,19 @@ func (f *ConfigurationFile) parsePropertiesFile(file ConfigFile) error {
 		s.WriteByte('\n')
 	}
 	if err := scanner.Err(); err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	l := &properties.Loader{Encoding: properties.UTF8, DisableExpansion: true}
 	p, err := l.LoadBytes(b)
 	if err != nil {
-		return errors.Wrap(err, "parser: could not load properties file for configuration update")
+		return fmt.Errorf("parser: could not load properties file for configuration update: %w", err)
 	}
 
 	for _, replace := range f.Replace {
 		data, err := f.LookupConfigurationValue(replace)
 		if err != nil {
-			return errors.Wrap(err, "parser: failed to lookup configuration value")
+			return fmt.Errorf("parser: failed to lookup configuration value: %w", err)
 		}
 
 		v, ok := p.Get(replace.Match)
@@ -690,7 +691,7 @@ func (f *ConfigurationFile) parsePropertiesFile(file ConfigFile) error {
 		}
 
 		if _, _, err := p.Set(replace.Match, data); err != nil {
-			return errors.Wrap(err, "parser: failed to set replacement value")
+			return fmt.Errorf("parser: failed to set replacement value: %w", err)
 		}
 	}
 
@@ -715,7 +716,7 @@ type sizeChecker interface {
 // data is too large, or would not fit in the disk space the file may use.
 func rewrite(file ConfigFile, data []byte) error {
 	if len(data) > maxConfigFileSize {
-		return errors.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
+		return fmt.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
 	}
 	if c, ok := file.(sizeChecker); ok {
 		if err := c.CheckSize(int64(len(data))); err != nil {
@@ -730,7 +731,7 @@ func rewrite(file ConfigFile, data []byte) error {
 		return err
 	}
 	if _, err := file.Write(data); err != nil {
-		return errors.Wrap(err, "parser: failed to write configuration file to disk")
+		return fmt.Errorf("parser: failed to write configuration file to disk: %w", err)
 	}
 	return nil
 }

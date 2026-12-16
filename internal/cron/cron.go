@@ -2,18 +2,19 @@ package cron
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/system"
 )
 
-const ErrCronRunning = errors.Sentinel("cron: job already running")
+var ErrCronRunning = errors.New("cron: job already running")
 
 var o system.AtomicBool
 
@@ -91,7 +92,7 @@ func Scheduler(ctx context.Context, m *server.Manager) (*Runner, error) {
 		return nil, errors.New("cron: cannot call scheduler more than once in application lifecycle")
 	}
 	if _, err := time.LoadLocation(config.Get().System.Timezone); err != nil {
-		return nil, errors.Wrap(err, "cron: failed to parse configured system timezone")
+		return nil, fmt.Errorf("cron: failed to parse configured system timezone: %w", err)
 	}
 
 	activity := activityCron{

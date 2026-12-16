@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/config"
@@ -166,10 +166,10 @@ func (m *Manager) PersistStates() error {
 	}
 	data, err := json.Marshal(states)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o600); err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	return nil
 }
@@ -178,12 +178,12 @@ func (m *Manager) PersistStates() error {
 func (m *Manager) ReadStates() (map[string]string, error) {
 	f, err := os.OpenFile(config.Get().System.GetStatesPath(), os.O_RDONLY|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	defer f.Close()
 	var states map[string]string
 	if err := json.NewDecoder(f).Decode(&states); err != nil && err != io.EOF {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	out := make(map[string]string, 0)
 	// Only return states for servers that we're currently tracking in the system.
@@ -207,7 +207,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 	// Setup the base server configuration data which will be used for all of the
 	// remaining functionality in this call.
 	if err := s.SyncWithConfiguration(data); err != nil {
-		return nil, errors.WithStackIf(err)
+		return nil, err
 	}
 	if s.ID() != uuid {
 		return nil, errors.New("server: configuration returned by the Panel is for a different server")
@@ -216,7 +216,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 	scfg := s.cfg.snapshot()
 	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), scfg.Egg.FileDenylist)
 	if err != nil {
-		return nil, errors.WithStackIf(err)
+		return nil, err
 	}
 
 	// Right now we only support a Docker based environment, so I'm going to hard code
@@ -256,9 +256,9 @@ func (m *Manager) init(ctx context.Context) error {
 	servers, err := m.client.GetServers(ctx, config.Get().RemoteQuery.BootServersPerPage)
 	if err != nil {
 		if !remote.IsRequestError(err) {
-			return errors.WithStackIf(err)
+			return err
 		}
-		return errors.WrapIf(err, "manager: failed to retrieve server configurations")
+		return fmt.Errorf("manager: failed to retrieve server configurations: %w", err)
 	}
 
 	start := time.Now()

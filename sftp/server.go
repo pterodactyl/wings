@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -18,7 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ed25519"
 	"golang.org/x/crypto/ssh"
@@ -227,11 +228,11 @@ func (c *SFTPServer) Run() error {
 			return err
 		}
 	} else if err != nil {
-		return errors.Wrap(err, "sftp: could not stat private key file")
+		return fmt.Errorf("sftp: could not stat private key file: %w", err)
 	}
 	pb, err := os.ReadFile(c.PrivateKeyPath())
 	if err != nil {
-		return errors.Wrap(err, "sftp: could not read private key file")
+		return fmt.Errorf("sftp: could not read private key file: %w", err)
 	}
 	private, err := ssh.ParsePrivateKey(pb)
 	if err != nil {
@@ -348,7 +349,7 @@ func sessionKey(sconn *ssh.ServerConn) string {
 // connection. The connection is closed if this does not complete in time.
 func handshake(conn net.Conn, config *ssh.ServerConfig, timeout time.Duration) (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return nil, nil, nil, errors.WithStack(err)
+		return nil, nil, nil, err
 	}
 	sconn, chans, reqs, err := ssh.NewServerConn(conn, config)
 	if err != nil {
@@ -356,7 +357,7 @@ func handshake(conn net.Conn, config *ssh.ServerConfig, timeout time.Duration) (
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = sconn.Close()
-		return nil, nil, nil, errors.WithStack(err)
+		return nil, nil, nil, err
 	}
 	return sconn, chans, reqs, nil
 }
@@ -469,7 +470,7 @@ func (c *SFTPServer) Handle(conn *ssh.ServerConn, srv *server.Server, channel ss
 
 	handler, err := NewHandler(conn, srv)
 	if err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	ctx := srv.Sftp().Context(handler.User())
@@ -483,7 +484,7 @@ func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, sr
 
 	handler, err := NewHandler(conn, srv)
 	if err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	if ctx == nil {
@@ -524,26 +525,29 @@ func (c *SFTPServer) serveSession(ctx context.Context, conn *ssh.ServerConn, srv
 func (c *SFTPServer) generateED25519PrivateKey() error {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return errors.Wrap(err, "sftp: failed to generate ED25519 private key")
+		return fmt.Errorf("sftp: failed to generate ED25519 private key: %w", err)
 	}
 	if err := os.MkdirAll(path.Dir(c.PrivateKeyPath()), 0o700); err != nil {
-		return errors.Wrap(err, "sftp: could not create internal sftp data directory")
+		return fmt.Errorf("sftp: could not create internal sftp data directory: %w", err)
 	}
 	o, err := os.OpenFile(c.PrivateKeyPath(), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 
 	b, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		_ = o.Close()
-		return errors.Wrap(err, "sftp: failed to marshal private key into bytes")
+		return fmt.Errorf("sftp: failed to marshal private key into bytes: %w", err)
 	}
 	if err := pem.Encode(o, &pem.Block{Type: "PRIVATE KEY", Bytes: b}); err != nil {
 		_ = o.Close()
-		return errors.Wrap(err, "sftp: failed to write ED25519 private key to disk")
+		return fmt.Errorf("sftp: failed to write ED25519 private key to disk: %w", err)
 	}
-	return errors.Wrap(o.Close(), "sftp: failed to close ED25519 private key file")
+	if err := o.Close(); err != nil {
+		return fmt.Errorf("sftp: failed to close ED25519 private key file: %w", err)
+	}
+	return nil
 }
 
 func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.SftpAuthRequestType, p string) (*ssh.Permissions, error) {

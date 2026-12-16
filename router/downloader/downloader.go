@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
@@ -45,18 +45,18 @@ func init() {
 	trnspt.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
-			return nil, errors.WithStack(err)
+			return nil, err
 		}
 		// Refuse the destination if any of its addresses are internal, or if it
 		// cannot be resolved.
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
 			slog.Debug("downloader: failed to resolve remote file host", "host", host, "error", err)
-			return nil, errors.WithStack(ErrInvalidIPAddress)
+			return nil, ErrInvalidIPAddress
 		}
 		for _, ip := range ips {
 			if isBlocked(host, ip) {
-				return nil, errors.WithStack(ErrInternalResolution)
+				return nil, ErrInternalResolution
 			}
 		}
 		return dialer.DialContext(context.WithValue(ctx, dialHostKey{}, host), network, addr)
@@ -89,15 +89,15 @@ type dialHostKey struct{}
 func checkConnection(ctx context.Context, _ string, address string, _ syscall.RawConn) error {
 	ipStr, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	ip, err := netip.ParseAddr(ipStr)
 	if err != nil {
-		return errors.WithStack(ErrInternalResolution)
+		return ErrInternalResolution
 	}
 	host, _ := ctx.Value(dialHostKey{}).(string)
 	if isBlocked(host, ip) {
-		return errors.WithStack(ErrInternalResolution)
+		return ErrInternalResolution
 	}
 	return nil
 }
@@ -117,10 +117,10 @@ var instance = &Downloader{
 	serverCache: make(map[string][]string),
 }
 
-const (
-	ErrInternalResolution = errors.Sentinel("downloader: destination resolves to internal network location")
-	ErrInvalidIPAddress   = errors.Sentinel("downloader: invalid IP address")
-	ErrDownloadFailed     = errors.Sentinel("downloader: download request failed")
+var (
+	ErrInternalResolution = errors.New("downloader: destination resolves to internal network location")
+	ErrInvalidIPAddress   = errors.New("downloader: invalid IP address")
+	ErrDownloadFailed     = errors.New("downloader: download request failed")
 )
 
 type Counter struct {
@@ -214,7 +214,7 @@ func (dl *Download) Execute() error {
 	// directory.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.req.URL.String(), nil)
 	if err != nil {
-		return errors.WrapIf(err, "downloader: failed to create request")
+		return fmt.Errorf("downloader: failed to create request: %w", err)
 	}
 
 	req.Header.Set("User-Agent", "Pterodactyl Panel (https://pterodactyl.io)")
@@ -223,7 +223,7 @@ func (dl *Download) Execute() error {
 		if IsDownloadError(err) {
 			return err
 		}
-		return errors.WithStack(fmt.Errorf("%w: %w", ErrDownloadFailed, err))
+		return fmt.Errorf("%w: %w", ErrDownloadFailed, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -238,7 +238,7 @@ func (dl *Download) Execute() error {
 		if contentDisposition := res.Header.Get("Content-Disposition"); contentDisposition != "" {
 			_, params, err := mime.ParseMediaType(contentDisposition)
 			if err != nil {
-				return errors.WrapIf(err, "downloader: invalid \"Content-Disposition\" header")
+				return fmt.Errorf("downloader: invalid \"Content-Disposition\" header: %w", err)
 			}
 
 			// Only use the name of the file, so that it is saved in the
@@ -269,7 +269,7 @@ func (dl *Download) Execute() error {
 	// size of the file won't exceed the disk limit.
 	r := io.TeeReader(res.Body, dl.counter(res.ContentLength))
 	if err := dl.server.Filesystem().Write(p, r, res.ContentLength, 0o644); err != nil {
-		return errors.WrapIf(err, "downloader: failed to write file to server directory")
+		return fmt.Errorf("downloader: failed to write file to server directory: %w", err)
 	}
 	return nil
 }

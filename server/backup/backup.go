@@ -11,7 +11,7 @@ import (
 	"path"
 	"strings"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/mholt/archives"
 	"golang.org/x/sync/errgroup"
@@ -174,7 +174,7 @@ func (b *Backup) Details(ctx context.Context, parts []remote.BackupPart) (*Archi
 	})
 
 	if err := g.Wait(); err != nil {
-		return nil, errors.WithStackDepth(err, 1)
+		return nil, err
 	}
 	return &ad, nil
 }

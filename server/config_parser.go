@@ -4,7 +4,7 @@ import (
 	"os"
 	"runtime"
 
-	"emperror.dev/errors"
+	"errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/parser"

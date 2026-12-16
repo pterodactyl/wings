@@ -3,6 +3,7 @@ package filesystem
 import (
 	"archive/tar"
 	"context"
+	"fmt"
 	"io"
 	iofs "io/fs"
 	"log/slog"
@@ -13,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/klauspost/pgzip"
 
 	"github.com/pterodactyl/wings/config"
@@ -139,7 +140,7 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	if len(a.Files) == 0 && len(a.Ignore) > 0 {
 		i, err := compileIgnore(a.Ignore)
 		if err != nil {
-			return errors.WrapIf(err, "filesystem: unable to compile archive ignore patterns")
+			return fmt.Errorf("filesystem: unable to compile archive ignore patterns: %w", err)
 		}
 		budget := newIgnoreMatchBudget(ignorePatternCount(a.Ignore))
 		callback = a.callback(baseDir, func(_ *os.Root, _, relative string, _ iofs.DirEntry) error {
@@ -267,7 +268,7 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return errors.WrapIff(err, "failed executing Lstat on '%s'", fullPath)
+		return fmt.Errorf("failed executing Lstat on '%s': %w", fullPath, err)
 	}
 
 	// Skip socket files as they are unsupported by archive/tar.
@@ -288,12 +289,12 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 
 	header, err := tar.FileInfoHeader(s, filepath.ToSlash(target))
 	if err != nil {
-		return errors.WrapIff(err, "failed to get tar#FileInfoHeader for '%s'", fullPath)
+		return fmt.Errorf("failed to get tar#FileInfoHeader for '%s': %w", fullPath, err)
 	}
 	header.Name = relative
 
 	if err := a.w.WriteHeader(header); err != nil {
-		return errors.WrapIff(err, "failed to write tar#FileInfoHeader for '%s'", fullPath)
+		return fmt.Errorf("failed to write tar#FileInfoHeader for '%s': %w", fullPath, err)
 	}
 
 	// If the size of the file is less than 1 (or not a regular file, e.g. symlink/fifo), skip copying body.
@@ -310,7 +311,7 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return errors.WrapIff(err, "failed to open '%s' for copying", header.Name)
+		return fmt.Errorf("failed to open '%s' for copying: %w", header.Name, err)
 	}
 	defer f.Close()
 
@@ -319,7 +320,7 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 	}
 
 	if _, err := io.CopyBuffer(a.w, io.LimitReader(f, header.Size), buf); err != nil {
-		return errors.WrapIff(err, "failed to copy '%s' to archive", header.Name)
+		return fmt.Errorf("failed to copy '%s' to archive: %w", header.Name, err)
 	}
 	return nil
 }

@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
 )
@@ -59,7 +57,7 @@ func (s *Server) SaveActivity(a RequestActivity, event models.Event, metadata mo
 		defer cancel()
 		db := database.Instance().WithContext(ctx)
 		if tx := db.Create(a.Event(event, metadata)); tx.Error != nil {
-			s.Log().Error("activity: failed to save event", "error", errors.WithStack(tx.Error), "event", event)
+			s.Log().Error("activity: failed to save event", "error", tx.Error, "event", event)
 			return
 		}
 		if models.ShouldPruneServerActivity(s.ID()) {

@@ -3,10 +3,9 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"reflect"
-
-	"emperror.dev/errors"
 
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
@@ -57,7 +56,7 @@ type eventMap struct {
 // this we'd end up flooding the Panel event log with excessive data that is of no use to end users.
 func (sc *sftpCron) Run(ctx context.Context) error {
 	if !sc.mu.SwapIf(true) {
-		return errors.WithStack(ErrCronRunning)
+		return ErrCronRunning
 	}
 	defer sc.mu.Store(false)
 
@@ -116,7 +115,7 @@ func (sc *sftpCron) sendBatch(ctx context.Context) (bool, error) {
 		return false, derr
 	}
 	if err != nil {
-		return false, errors.Wrap(err, "failed to send sftp activity logs to Panel")
+		return false, fmt.Errorf("failed to send sftp activity logs to Panel: %w", err)
 	}
 	return full && len(done) > 0, nil
 }
@@ -134,7 +133,7 @@ func (sc *sftpCron) fetchRecords(ctx context.Context, offset int, limit int) (ac
 		Limit(limit).
 		Find(&activity)
 	if tx.Error != nil {
-		err = errors.WithStack(tx.Error)
+		err = tx.Error
 	}
 	return
 }

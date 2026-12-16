@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -12,7 +13,7 @@ import (
 	"text/template"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -72,7 +73,7 @@ func (s *Server) install(reinstall bool) error {
 	// the panel once the installation is completed.
 	s.Events().Publish(InstallCompletedEvent, "")
 
-	return errors.WithStackIf(err)
+	return err
 }
 
 // Reinstall reinstalls a server's software by utilizing the installation script
@@ -91,13 +92,13 @@ func (s *Server) Reinstall() error {
 	if s.Environment.State() != environment.ProcessOfflineState {
 		s.Log().Debug("waiting for server instance to enter a stopped state")
 		if err := s.Environment.WaitForStop(s.Context(), time.Second*10, true); err != nil {
-			return errors.WrapIf(err, "install: failed to stop running environment")
+			return fmt.Errorf("install: failed to stop running environment: %w", err)
 		}
 	}
 
 	s.Log().Info("syncing server state with remote source before executing re-installation process")
 	if err := s.Sync(); err != nil {
-		return errors.WrapIf(err, "install: failed to sync server state with Panel")
+		return fmt.Errorf("install: failed to sync server state with Panel: %w", err)
 	}
 
 	return s.install(true)
@@ -299,11 +300,11 @@ func (ip *InstallationProcess) writeScriptToDisk() error {
 	// Make sure the temp directory root exists before trying to make a directory within it. The
 	// os.TempDir call expects this base to exist, it won't create it for you.
 	if err := os.MkdirAll(ip.tempDir(), 0o700); err != nil {
-		return errors.WithMessage(err, "could not create temporary directory for install process")
+		return fmt.Errorf("could not create temporary directory for install process: %w", err)
 	}
 	f, err := os.OpenFile(filepath.Join(ip.tempDir(), "install.sh"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644) //nolint:gosec // read by the install container, which may not run as root
 	if err != nil {
-		return errors.WithMessage(err, "failed to write server installation script to disk before mount")
+		return fmt.Errorf("failed to write server installation script to disk before mount: %w", err)
 	}
 	if _, err := io.Copy(f, strings.NewReader(strings.ReplaceAll(ip.Script.Script, "\r\n", "\n"))); err != nil {
 		_ = f.Close()
@@ -382,13 +383,13 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 // the error is returned.
 func (ip *InstallationProcess) BeforeExecute() error {
 	if err := ip.writeScriptToDisk(); err != nil {
-		return errors.WithMessage(err, "failed to write installation script to disk")
+		return fmt.Errorf("failed to write installation script to disk: %w", err)
 	}
 	if err := ip.pullInstallationImage(); err != nil {
-		return errors.WithMessage(err, "failed to pull updated installation container image for server")
+		return fmt.Errorf("failed to pull updated installation container image for server: %w", err)
 	}
 	if err := ip.RemoveContainer(); err != nil {
-		return errors.WithMessage(err, "failed to remove existing install container for server")
+		return fmt.Errorf("failed to remove existing install container for server: %w", err)
 	}
 	return nil
 }

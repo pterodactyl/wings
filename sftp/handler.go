@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 

@@ -6,8 +6,6 @@ import (
 	"net/http"
 	"slices"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
 	"github.com/pterodactyl/wings/remote"
@@ -95,7 +93,7 @@ func deleteActivity(ctx context.Context, ids []int) error {
 		end := min(start+32000, len(ids))
 		tx := database.Instance().WithContext(ctx).Where("id IN ?", ids[start:end]).Delete(&models.Activity{})
 		if tx.Error != nil {
-			return errors.WithStack(tx.Error)
+			return tx.Error
 		}
 	}
 	return nil
@@ -120,7 +118,7 @@ func pruneActivityWithLimits(ctx context.Context, maxPerServer int64, maxTotal i
 		Select("server, COUNT(*) as count").
 		Group("server").
 		Scan(&counts); tx.Error != nil {
-		return errors.WithStack(tx.Error)
+		return tx.Error
 	}
 	if len(counts) == 0 {
 		return nil
@@ -183,7 +181,7 @@ func pruneActivityWithLimits(ctx context.Context, maxPerServer int64, maxTotal i
 		}
 		n, err := models.PruneServerActivity(db, sc.Server, targets[i])
 		if err != nil {
-			return errors.WithStack(err)
+			return err
 		}
 		deleted += n
 	}

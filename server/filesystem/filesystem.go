@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gabriel-vasile/mimetype"
 	ignore "github.com/sabhiram/go-gitignore"
 
@@ -204,10 +204,10 @@ func (fs *Filesystem) openRegular(clean string) (*os.File, error) {
 		return nil, mapRootError(clean, err)
 	}
 	if st.IsDir() {
-		return nil, errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+		return nil, &Error{code: ErrCodeIsDirectory, resolved: clean}
 	}
 	if !st.Mode().IsRegular() {
-		return nil, errors.WithStack(&Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular})
+		return nil, &Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular}
 	}
 	f, err := root.OpenFile(clean, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -220,11 +220,11 @@ func (fs *Filesystem) openRegular(clean string) (*os.File, error) {
 	}
 	if fst.IsDir() {
 		_ = f.Close()
-		return nil, errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+		return nil, &Error{code: ErrCodeIsDirectory, resolved: clean}
 	}
 	if !fst.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, errors.WithStack(&Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular})
+		return nil, &Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular}
 	}
 	return f, nil
 }
@@ -306,7 +306,7 @@ func (fs *Filesystem) openForWrite(p string, flag int, mode os.FileMode) (*os.Fi
 		return nil, 0, err
 	}
 	if clean == "." {
-		return nil, 0, errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+		return nil, 0, &Error{code: ErrCodeIsDirectory, resolved: clean}
 	}
 	root, err := fs.openRoot()
 	if err != nil {
@@ -315,10 +315,10 @@ func (fs *Filesystem) openForWrite(p string, flag int, mode os.FileMode) (*os.Fi
 
 	if st, err := root.Stat(clean); err == nil {
 		if st.IsDir() {
-			return nil, 0, errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+			return nil, 0, &Error{code: ErrCodeIsDirectory, resolved: clean}
 		}
 		if !st.Mode().IsRegular() {
-			return nil, 0, errors.WithStack(&Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular})
+			return nil, 0, &Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, 0, mapRootError(p, err)
@@ -340,11 +340,11 @@ func (fs *Filesystem) openForWrite(p string, flag int, mode os.FileMode) (*os.Fi
 	}
 	if st.IsDir() {
 		_ = file.Close()
-		return nil, 0, errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+		return nil, 0, &Error{code: ErrCodeIsDirectory, resolved: clean}
 	}
 	if !st.Mode().IsRegular() {
 		_ = file.Close()
-		return nil, 0, errors.WithStack(&Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular})
+		return nil, 0, &Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular}
 	}
 	size := st.Size()
 	if flag&os.O_TRUNC != 0 {
@@ -379,7 +379,7 @@ func (fs *Filesystem) checkNotDirectory(p string) error {
 		return err
 	}
 	if st, err := root.Lstat(clean); err == nil && st.IsDir() {
-		return errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: clean})
+		return &Error{code: ErrCodeIsDirectory, resolved: clean}
 	}
 	return nil
 }
@@ -669,7 +669,7 @@ func (fs *Filesystem) ChownOne(p string) error {
 		return nil
 	}
 	if err := fs.chownFile(p); err != nil {
-		return errors.Wrap(err, "server/filesystem: chown: failed to chown path")
+		return fmt.Errorf("server/filesystem: chown: failed to chown path: %w", err)
 	}
 	return nil
 }
@@ -695,7 +695,7 @@ func (fs *Filesystem) Chown(p string) error {
 	}
 
 	if err := fs.chownFile(clean); err != nil {
-		return errors.Wrap(err, "server/filesystem: chown: failed to chown path")
+		return fmt.Errorf("server/filesystem: chown: failed to chown path: %w", err)
 	}
 	if !st.IsDir() {
 		return nil
@@ -795,7 +795,7 @@ func (fs *Filesystem) Copy(p string) error {
 		return os.ErrNotExist
 	}
 	if !st.Mode().IsRegular() {
-		return errors.WithStack(&Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular})
+		return &Error{code: ErrCodeNotRegular, resolved: clean, err: ErrNotRegular}
 	}
 
 	source, err := root.OpenFile(clean, os.O_RDONLY|syscall.O_NONBLOCK, 0)

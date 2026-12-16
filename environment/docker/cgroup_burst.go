@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"

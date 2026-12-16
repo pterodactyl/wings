@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,7 @@ import (
 	"syscall"
 	"testing"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 )
 
@@ -42,7 +43,7 @@ func TestRequestErrorAbortDoesNotLogQuery(t *testing.T) {
 }
 
 func TestRequestErrorMatchesWrappedSyscallError(t *testing.T) {
-	err := errors.WithStack(os.NewSyscallError("readdirent", syscall.ENOTDIR))
+	err := os.NewSyscallError("readdirent", syscall.ENOTDIR)
 	re := NewError(err)
 
 	status, msg := re.asFilesystemError()
@@ -61,12 +62,12 @@ func TestRequestErrorAbortSetsContextStatuses(t *testing.T) {
 	}{
 		{
 			name:       "wrapped context canceled",
-			err:        errors.Wrap(context.Canceled, "client closed connection"),
+			err:        fmt.Errorf("client closed connection: %w", context.Canceled),
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "wrapped deadline exceeded",
-			err:        errors.Wrap(context.DeadlineExceeded, "timed out"),
+			err:        fmt.Errorf("timed out: %w", context.DeadlineExceeded),
 			wantStatus: http.StatusGatewayTimeout,
 		},
 	}

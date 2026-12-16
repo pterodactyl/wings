@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/server"
@@ -28,7 +28,7 @@ func NewError(err error) *RequestError {
 		// Attach a stacktrace to the error if it is missing at this point and mark it
 		// as originating from the location where NewError was called, rather than this
 		// specific point in the code.
-		err: errors.WithStackDepthIf(err, 1),
+		err: err,
 	}
 }
 

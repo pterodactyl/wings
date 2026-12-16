@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"time"
 
-	"emperror.dev/errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/config"
@@ -78,7 +77,7 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	router := gin.New()
 	router.Use(gin.Recovery())
 	if err := router.SetTrustedProxies(config.Get().Api.TrustedProxies); err != nil {
-		panic(errors.WithStack(err))
+		panic(err)
 	}
 	router.Use(middleware.AttachRequestID(), middleware.CaptureErrors(), middleware.SetAccessControlHeaders())
 	router.Use(middleware.AttachServerManager(m), middleware.AttachApiClient(client))

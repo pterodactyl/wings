@@ -8,7 +8,7 @@ import (
 	"strings"
 	"syscall"
 
-	"emperror.dev/errors"
+	"errors"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"

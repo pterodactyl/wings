@@ -1,10 +1,10 @@
 package database
 
 import (
+	"fmt"
 	"path/filepath"
 	"time"
 
-	"emperror.dev/errors"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -30,23 +30,23 @@ func Initialize() error {
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
-		return errors.Wrap(err, "database: could not open database file")
+		return fmt.Errorf("database: could not open database file: %w", err)
 	}
 	db = instance
 	if sql, err := db.DB(); err != nil {
-		return errors.WithStack(err)
+		return err
 	} else {
 		sql.SetMaxOpenConns(1)
 		sql.SetConnMaxLifetime(time.Hour)
 	}
 	if tx := db.Exec("PRAGMA synchronous = OFF"); tx.Error != nil {
-		return errors.WithStack(tx.Error)
+		return tx.Error
 	}
 	if tx := db.Exec("PRAGMA journal_mode = MEMORY"); tx.Error != nil {
-		return errors.WithStack(tx.Error)
+		return tx.Error
 	}
 	if err := db.AutoMigrate(&models.Activity{}); err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	return nil
 }

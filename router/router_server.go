@@ -7,7 +7,7 @@ import (
 	"os"
 	"strconv"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/router/downloader"

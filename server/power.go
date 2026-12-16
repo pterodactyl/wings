@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
@@ -94,13 +94,13 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 			// time than that passes an error will be propagated back up the chain and this
 			// request will be aborted.
 			if err := s.powerLock.TryAcquire(ctx); err != nil {
-				return errors.Wrap(err, fmt.Sprintf("could not acquire lock on power action after %d seconds", wait))
+				return fmt.Errorf("%s: %w", fmt.Sprintf("could not acquire lock on power action after %d seconds", wait), err)
 			}
 		} else {
 			// If no wait duration was provided we will attempt to immediately acquire the lock
 			// and bail out with a context deadline error if it is not acquired immediately.
 			if err := s.powerLock.Acquire(); err != nil {
-				return errors.Wrap(err, "failed to acquire exclusive lock for power actions")
+				return fmt.Errorf("failed to acquire exclusive lock for power actions: %w", err)
 			}
 		}
 
@@ -177,7 +177,7 @@ func (s *Server) onBeforeStart() error {
 	// to the environment.
 	s.Log().Info("syncing server configuration with panel")
 	if err := s.Sync(); err != nil {
-		return errors.WithMessage(err, "unable to sync server data from Panel instance")
+		return fmt.Errorf("unable to sync server data from Panel instance: %w", err)
 	}
 
 	// Disallow start & restart if the server is suspended. Do this check after performing a sync
@@ -212,7 +212,7 @@ func (s *Server) onBeforeStart() error {
 		// Ensure all the server file permissions are set correctly before booting the process.
 		s.Log().Debug("chowning server root directory...")
 		if err := s.Filesystem().Chown("/"); err != nil {
-			return errors.WithMessage(err, "failed to chown root server directory during pre-boot process")
+			return fmt.Errorf("failed to chown root server directory during pre-boot process: %w", err)
 		}
 	}
 

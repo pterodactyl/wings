@@ -15,7 +15,7 @@ import (
 
 	"github.com/pterodactyl/wings/internal/models"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/cenkalti/backoff/v5"
 
 	"github.com/pterodactyl/wings/system"
@@ -159,7 +159,7 @@ func (c *client) request(ctx context.Context, method, path string, body *bytes.B
 			// send no data if there was initially a body since the "requestOnce" method will read
 			// the whole buffer, thus leaving it empty at the end.
 			if _, err := b.Write(body.Bytes()); err != nil {
-				return nil, backoff.Permanent(errors.Wrap(err, "http: failed to copy body buffer"))
+				return nil, backoff.Permanent(fmt.Errorf("http: failed to copy body buffer: %w", err))
 			}
 		}
 		r, err := c.requestOnce(ctx, method, path, &b, opts...)
@@ -167,7 +167,7 @@ func (c *client) request(ctx context.Context, method, path string, body *bytes.B
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, backoff.Permanent(err)
 			}
-			return nil, errors.WrapIf(err, "http: request creation failed")
+			return nil, fmt.Errorf("http: request creation failed: %w", err)
 		}
 		if r.HasError() {
 			// Close the request body after returning the error to free up resources.
@@ -239,7 +239,7 @@ func (r *Response) Read() ([]byte, error) {
 		var err error
 		b, err = io.ReadAll(io.LimitReader(r.Response.Body, maxResponseBodySize+1))
 		if err != nil {
-			return nil, errors.Wrap(err, "remote: failed to read response body")
+			return nil, fmt.Errorf("remote: failed to read response body: %w", err)
 		}
 		if len(b) > maxResponseBodySize {
 			return nil, errors.New("remote: response body exceeds maximum allowed size")
@@ -258,7 +258,7 @@ func (r *Response) BindJSON(v interface{}) error {
 		return err
 	}
 	if err := json.Unmarshal(b, &v); err != nil {
-		return errors.Wrap(err, "remote: could not unmarshal response")
+		return fmt.Errorf("remote: could not unmarshal response: %w", err)
 	}
 	return nil
 }
@@ -288,7 +288,7 @@ func (r *Response) Error() error {
 
 	e.response = r.Response
 
-	return errors.WithStackDepth(e, 1)
+	return e
 }
 
 // Logs the request into the debug log with all of the important request bits.

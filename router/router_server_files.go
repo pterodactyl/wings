@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
 
@@ -530,7 +530,7 @@ func postServerDecompressFiles(c *gin.Context) {
 		// much we specifically can do. They'll need to stop the running server process in order to overwrite
 		// a file like this.
 		if strings.Contains(err.Error(), "text file busy") {
-			lg.Warn("failed to decompress file: text file busy", "error", errors.WithStackIf(err))
+			lg.Warn("failed to decompress file: text file busy", "error", err)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"error": "One or more files this archive is attempting to overwrite are currently in use by another process. Please try again.",
 			})

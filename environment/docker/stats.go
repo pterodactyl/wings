@@ -3,11 +3,12 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
@@ -19,14 +20,14 @@ import (
 func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 	ins, err := e.ContainerInspect(ctx)
 	if err != nil {
-		return 0, errors.Wrap(err, "environment: could not inspect container")
+		return 0, fmt.Errorf("environment: could not inspect container: %w", err)
 	}
 	if ins.State == nil || !ins.State.Running {
 		return 0, nil
 	}
 	started, err := time.Parse(time.RFC3339, ins.State.StartedAt)
 	if err != nil {
-		return 0, errors.Wrap(err, "environment: failed to parse container start time")
+		return 0, fmt.Errorf("environment: failed to parse container start time: %w", err)
 	}
 	return time.Since(started).Milliseconds(), nil
 }

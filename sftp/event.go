@@ -5,8 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
 	"github.com/pterodactyl/wings/server"
@@ -82,7 +80,7 @@ func (eh *eventHandler) Log(e models.Event, fa FileAction) error {
 
 	db := database.Instance()
 	if tx := db.Create(a.SetUser(eh.user)); tx.Error != nil {
-		return errors.WithStack(tx.Error)
+		return tx.Error
 	}
 	if models.ShouldPruneServerActivity(eh.server) {
 		_, _ = models.PruneServerActivity(db, eh.server, models.MaxStoredActivityPerServer)
@@ -94,6 +92,6 @@ func (eh *eventHandler) Log(e models.Event, fa FileAction) error {
 // if an error is encountered during the logging of the event.
 func (eh *eventHandler) MustLog(e models.Event, fa FileAction) {
 	if err := eh.Log(e, fa); err != nil {
-		slog.Error("sftp: failed to log event", "error", errors.WithStack(err), "event", e)
+		slog.Error("sftp: failed to log event", "error", err, "event", e)
 	}
 }

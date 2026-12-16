@@ -2,9 +2,8 @@ package cron
 
 import (
 	"context"
+	"fmt"
 	"net"
-
-	"emperror.dev/errors"
 
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
@@ -26,7 +25,7 @@ func (ac *activityCron) Run(ctx context.Context) error {
 	// Don't execute this cron if there is currently one running. Once this task is completed
 	// go ahead and mark it as no longer running.
 	if !ac.mu.SwapIf(true) {
-		return errors.WithStack(ErrCronRunning)
+		return ErrCronRunning
 	}
 	defer ac.mu.Store(false)
 
@@ -62,7 +61,7 @@ func (ac *activityCron) sendBatch(ctx context.Context) (int, error) {
 		Limit(ac.batchSize()).
 		Find(&activity)
 	if tx.Error != nil {
-		return 0, errors.WithStack(tx.Error)
+		return 0, tx.Error
 	}
 	if len(activity) == 0 {
 		return 0, nil
@@ -86,7 +85,7 @@ func (ac *activityCron) sendBatch(ctx context.Context) (int, error) {
 		return 0, derr
 	}
 	if err != nil {
-		return 0, errors.WrapIf(err, "cron: failed to send activity events to Panel")
+		return 0, fmt.Errorf("cron: failed to send activity events to Panel: %w", err)
 	}
 	return len(activity), nil
 }

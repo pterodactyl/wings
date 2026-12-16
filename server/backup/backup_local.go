@@ -2,10 +2,11 @@ package backup
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/mholt/archives"
 
 	"github.com/pterodactyl/wings/config"
@@ -84,7 +85,7 @@ func (b *LocalBackup) Generate(ctx context.Context, fsys *filesystem.Filesystem,
 	ad, err := b.Details(ctx, nil)
 	if err != nil {
 		_ = os.Remove(b.Path())
-		return nil, errors.WrapIf(err, "backup: failed to get archive details for local backup")
+		return nil, fmt.Errorf("backup: failed to get archive details for local backup: %w", err)
 	}
 	return ad, nil
 }

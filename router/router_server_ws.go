@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 	ws "github.com/gorilla/websocket"
 	"github.com/pterodactyl/wings/router/middleware"

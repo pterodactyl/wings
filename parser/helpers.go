@@ -2,20 +2,21 @@ package parser
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 // ErrNotFound is returned when a conditional regex replacement targets a path
 // that does not exist in the document.
-var ErrNotFound = errors.Sentinel("parser: path not found")
+var ErrNotFound = errors.New("parser: path not found")
 
 // Regex to match {{ config.$1 }} placeholders resolved against the templatable
 // subset of Wings' configuration.
@@ -143,7 +144,7 @@ func (f *ConfigurationFile) IterateOverJson(data []byte) ([]byte, error) {
 					if errors.Is(err, ErrNotFound) {
 						continue
 					}
-					return nil, errors.WithMessage(err, "failed to set config value of wildcard child")
+					return nil, fmt.Errorf("failed to set config value of wildcard child: %w", err)
 				}
 				out = next
 			}
@@ -155,7 +156,7 @@ func (f *ConfigurationFile) IterateOverJson(data []byte) ([]byte, error) {
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
-			return nil, errors.WithMessage(err, "unable to set config value at pathway: "+v.Match)
+			return nil, fmt.Errorf("%s: %w", "unable to set config value at pathway: "+v.Match, err)
 		}
 		out = next
 	}
@@ -185,7 +186,7 @@ func setValueAtPath(doc []byte, path string, value any) ([]byte, error) {
 		var err error
 		doc, err = sjson.SetBytes(doc, arrPath, initVal)
 		if err != nil {
-			return nil, errors.WithMessage(err, "failed to create empty array for missing element")
+			return nil, fmt.Errorf("failed to create empty array for missing element: %w", err)
 		}
 	}
 

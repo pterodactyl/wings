@@ -3,7 +3,7 @@ package server
 import (
 	"testing"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pterodactyl/wings/system"

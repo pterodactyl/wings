@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/cenkalti/backoff/v5"
 	"github.com/mholt/archives"
 
@@ -75,7 +75,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 
 	rc, err := os.Open(s.Path())
 	if err != nil {
-		return nil, errors.Wrap(err, "backup: could not read archive from disk")
+		return nil, fmt.Errorf("backup: could not read archive from disk: %w", err)
 	}
 	defer rc.Close()
 
@@ -85,7 +85,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 	}
 	ad, err := s.Details(ctx, parts)
 	if err != nil {
-		return nil, errors.WrapIf(err, "backup: failed to get archive details after upload")
+		return nil, fmt.Errorf("backup: failed to get archive details after upload: %w", err)
 	}
 	return ad, nil
 }
@@ -206,7 +206,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 	if rs, ok := fu.ReadCloser.(io.ReadSeeker); ok {
 		pos, err := rs.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return "", errors.Wrap(err, "backup: failed to determine S3 part offset")
+			return "", fmt.Errorf("backup: failed to determine S3 part offset: %w", err)
 		}
 		seeker = rs
 		startPos = pos
@@ -214,7 +214,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 		var err error
 		buffered, err = io.ReadAll(io.LimitReader(fu.ReadCloser, size))
 		if err != nil {
-			return "", errors.Wrap(err, "backup: failed to read S3 part")
+			return "", fmt.Errorf("backup: failed to read S3 part: %w", err)
 		}
 		size = int64(len(buffered))
 	}
@@ -223,7 +223,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 		var body io.ReadCloser
 		if seeker != nil {
 			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
-				return "", backoff.Permanent(errors.Wrap(err, "backup: failed to rewind S3 part"))
+				return "", backoff.Permanent(fmt.Errorf("backup: failed to rewind S3 part: %w", err))
 			}
 			body = io.NopCloser(io.LimitReader(seeker, size))
 		} else {
@@ -232,7 +232,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 
 		r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, body)
 		if err != nil {
-			return "", backoff.Permanent(errors.Wrap(err, "backup: could not create request for S3"))
+			return "", backoff.Permanent(fmt.Errorf("backup: could not create request for S3: %w", err))
 		}
 		r.ContentLength = size
 		r.Header.Add("Content-Length", strconv.FormatInt(size, 10))
@@ -245,7 +245,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 			}
 			// Don't use a permanent error here, if there is a temporary resolution error with
 			// the URL due to DNS issues we want to keep re-trying.
-			return "", errors.Wrap(err, "backup: S3 HTTP request failed")
+			return "", fmt.Errorf("backup: S3 HTTP request failed: %w", err)
 		}
 		_ = res.Body.Close()
 

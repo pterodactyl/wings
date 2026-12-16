@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"sync"
 
-	"emperror.dev/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/internal/models"
@@ -62,7 +61,7 @@ func (c *client) GetServers(ctx context.Context, limit int) ([]RawServerData, er
 func (c *client) ResetServersState(ctx context.Context) error {
 	res, err := c.Post(ctx, "/servers/reset", nil)
 	if err != nil {
-		return errors.WrapIf(err, "remote: failed to reset server state on Panel")
+		return fmt.Errorf("remote: failed to reset server state on Panel: %w", err)
 	}
 	_ = res.Body.Close()
 	return nil
@@ -184,7 +183,7 @@ func (c *client) SendRestorationStatus(ctx context.Context, backup string, succe
 func (c *client) SendActivityLogs(ctx context.Context, activity []models.Activity) error {
 	resp, err := c.Post(ctx, "/activity", d{"data": activity})
 	if err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 	_ = resp.Body.Close()
 	return nil

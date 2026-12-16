@@ -2,12 +2,13 @@ package docker
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -28,7 +29,7 @@ func (e *Environment) OnBeforeStart(ctx context.Context) error {
 	// Always destroy and re-create the server container to ensure that synced data from the Panel is used.
 	if _, err := e.client.ContainerRemove(ctx, e.Id, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
 		if !cerrdefs.IsNotFound(err) {
-			return errors.WrapIf(err, "environment/docker: failed to remove container during pre-boot")
+			return fmt.Errorf("environment/docker: failed to remove container during pre-boot: %w", err)
 		}
 	}
 
@@ -72,7 +73,7 @@ func (e *Environment) Start(ctx context.Context) error {
 		//
 		// @see https://github.com/pterodactyl/panel/issues/2000
 		if !cerrdefs.IsNotFound(err) {
-			return errors.WrapIf(err, "environment/docker: failed to inspect container")
+			return fmt.Errorf("environment/docker: failed to inspect container: %w", err)
 		}
 	} else {
 		// If the server is running update our internal state and continue on with the attach.
@@ -88,7 +89,7 @@ func (e *Environment) Start(ctx context.Context) error {
 		// to truncate them.
 		if _, err := os.Stat(c.LogPath); err == nil {
 			if err := os.Truncate(c.LogPath, 0); err != nil {
-				return errors.Wrap(err, "environment/docker: failed to truncate instance logs")
+				return fmt.Errorf("environment/docker: failed to truncate instance logs: %w", err)
 			}
 		}
 	}
@@ -103,7 +104,7 @@ func (e *Environment) Start(ctx context.Context) error {
 	// exists on the system, and rebuild the container if that is required for server booting to
 	// occur.
 	if err := e.OnBeforeStart(ctx); err != nil {
-		return errors.WrapIf(err, "environment/docker: failed to run pre-boot process")
+		return fmt.Errorf("environment/docker: failed to run pre-boot process: %w", err)
 	}
 
 	// If we cannot start & attach to the container in 30 seconds something has gone
@@ -119,12 +120,12 @@ func (e *Environment) Start(ctx context.Context) error {
 	// By explicitly attaching to the instance before we start it, we can immediately
 	// react to errors/output stopping/etc. when starting.
 	if err := e.Attach(actx); err != nil {
-		return errors.WrapIf(err, "environment/docker: failed to attach to container")
+		return fmt.Errorf("environment/docker: failed to attach to container: %w", err)
 	}
 
 	if _, err := e.client.ContainerStart(actx, e.Id, client.ContainerStartOptions{}); err != nil {
 		e.closeStream()
-		return errors.WrapIf(err, "environment/docker: failed to start container")
+		return fmt.Errorf("environment/docker: failed to start container: %w", err)
 	}
 
 	e.applyCpuBurst(actx)
@@ -202,7 +203,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 			e.SetState(environment.ProcessOfflineState)
 			return nil
 		}
-		return errors.Wrap(err, "environment/docker: cannot stop container")
+		return fmt.Errorf("environment/docker: cannot stop container: %w", err)
 	}
 
 	return nil
@@ -275,7 +276,7 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 			}
 			return doTermination("wait")
 		}
-		return errors.WrapIf(err, "environment/docker: error waiting on container to enter \"not-running\" state")
+		return fmt.Errorf("environment/docker: error waiting on container to enter \"not-running\" state: %w", err)
 	case <-wait.Result:
 	}
 
@@ -291,7 +292,7 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
-		return errors.WithStack(err)
+		return err
 	}
 
 	if c.State == nil || !c.State.Running {
@@ -309,7 +310,7 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 	// We set it to stopping than offline to prevent crash detection from being triggered.
 	e.SetState(environment.ProcessStoppingState)
 	if _, err := e.client.ContainerKill(ctx, e.Id, client.ContainerKillOptions{Signal: signal}); err != nil && !cerrdefs.IsNotFound(err) {
-		return errors.WithStack(err)
+		return err
 	}
 
 	return nil
@@ -320,7 +321,7 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 func (e *Environment) Terminate(ctx context.Context, signal string) error {
 	// Send the signal to the container to kill it
 	if err := e.SignalContainer(ctx, signal); err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 
 	// We expect Terminate to instantly kill the container

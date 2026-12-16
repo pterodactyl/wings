@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -22,7 +22,7 @@ import (
 	"github.com/pterodactyl/wings/system"
 )
 
-var ErrNotAttached = errors.Sentinel("not attached to instance")
+var ErrNotAttached = errors.New("not attached to instance")
 
 // commandWriteTimeout is the amount of time allowed for a command to be written
 // to the input of a server process.
@@ -63,7 +63,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 	// Set the stream again with the container.
 	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
 	if err != nil {
-		return errors.WrapIf(err, "environment/docker: error while attaching to container")
+		return fmt.Errorf("environment/docker: error while attaching to container: %w", err)
 	}
 
 	stream := &st.HijackedResponse
@@ -184,7 +184,7 @@ func (e *Environment) InSituUpdate() error {
 		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
-		return errors.Wrap(err, "environment/docker: could not inspect container")
+		return fmt.Errorf("environment/docker: could not inspect container: %w", err)
 	}
 
 	// The kernel rejects a CFS quota lower than the current burst, so remove the
@@ -201,7 +201,7 @@ func (e *Environment) InSituUpdate() error {
 	if _, err := e.client.ContainerUpdate(ctx, e.Id, client.ContainerUpdateOptions{
 		Resources: &resources,
 	}); err != nil {
-		return errors.Wrap(err, "environment/docker: could not update container")
+		return fmt.Errorf("environment/docker: could not update container: %w", err)
 	}
 
 	e.applyCpuBurst(ctx)
@@ -220,7 +220,7 @@ func (e *Environment) Create() error {
 	if _, err := e.ContainerInspect(ctx); err == nil {
 		return nil
 	} else if !cerrdefs.IsNotFound(err) {
-		return errors.WrapIf(err, "environment/docker: failed to inspect container")
+		return fmt.Errorf("environment/docker: failed to inspect container: %w", err)
 	}
 
 	e.mu.RLock()
@@ -229,7 +229,7 @@ func (e *Environment) Create() error {
 
 	// Try to pull the requested image before creating the container.
 	if err := e.ensureImageExists(image); err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	cfg := config.Get()
@@ -344,7 +344,7 @@ func (e *Environment) Create() error {
 		HostConfig: hostConf,
 		Name:       e.Id,
 	}); err != nil {
-		return errors.Wrap(err, "environment/docker: failed to create container")
+		return fmt.Errorf("environment/docker: failed to create container: %w", err)
 	}
 
 	return nil
@@ -402,7 +402,7 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 	stop := e.meta.Stop
 	e.mu.RUnlock()
 	if stream == nil {
-		return errors.Wrap(ErrNotAttached, "environment/docker: cannot send command to container")
+		return fmt.Errorf("environment/docker: cannot send command to container: %w", ErrNotAttached)
 	}
 
 	// If the command being processed is the same as the process stop command then we
@@ -419,7 +419,7 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 
 	wait := time.Until(deadline)
 	if wait <= 0 {
-		return errors.Wrap(context.DeadlineExceeded, "environment/docker: could not write to container stream")
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", context.DeadlineExceeded)
 	}
 
 	// Serialize stream writes so concurrent callers cannot extend the write
@@ -432,9 +432,9 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 		defer func() { <-sem }()
 	case <-ctx.Done():
 		timer.Stop()
-		return errors.Wrap(ctx.Err(), "environment/docker: could not write to container stream")
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", ctx.Err())
 	case <-timer.C:
-		return errors.Wrap(context.DeadlineExceeded, "environment/docker: could not write to container stream")
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", context.DeadlineExceeded)
 	}
 
 	// Re-read the stream after acquiring the write lock in case it changed.
@@ -442,10 +442,10 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 	stream = e.stream
 	e.mu.RUnlock()
 	if stream == nil {
-		return errors.Wrap(ErrNotAttached, "environment/docker: cannot send command to container")
+		return fmt.Errorf("environment/docker: cannot send command to container: %w", ErrNotAttached)
 	}
 	if err := ctx.Err(); err != nil {
-		return errors.Wrap(err, "environment/docker: could not write to container stream")
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", err)
 	}
 
 	// The process may never read its input, so don't wait forever for there to be
@@ -471,7 +471,10 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 		close(watchDone)
 	}
 
-	return errors.Wrap(err, "environment/docker: could not write to container stream")
+	if err != nil {
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", err)
+	}
+	return nil
 }
 
 // Readlog reads the log file for the server. This does not care if the server
@@ -484,7 +487,7 @@ func (e *Environment) Readlog(lines int) ([]string, error) {
 		Tail:       strconv.Itoa(lines),
 	})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	defer r.Close()
 
@@ -543,7 +546,7 @@ func (e *Environment) ensureImageExists(img string) error {
 		if ierr != nil {
 			// Well damn, something has gone really wrong here, just go ahead and abort there
 			// isn't much anything we can do to try and self-recover from this.
-			return errors.Wrap(ierr, "environment/docker: failed to list images")
+			return fmt.Errorf("environment/docker: failed to list images: %w", ierr)
 		}
 
 		for _, img2 := range images.Items {
@@ -564,7 +567,7 @@ func (e *Environment) ensureImageExists(img string) error {
 			}
 		}
 
-		return errors.Wrapf(err, "environment/docker: failed to pull \"%s\" image for server", img)
+		return fmt.Errorf("environment/docker: failed to pull \"%s\" image for server: %w", img, err)
 	}
 	defer out.Close()
 

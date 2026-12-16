@@ -4,12 +4,12 @@ import (
 	"context"
 	"sync"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 var (
-	ErrLockerLocked    = errors.Sentinel("locker: cannot acquire lock, already locked")
-	ErrLockerDestroyed = errors.Sentinel("locker: cannot acquire lock, locker destroyed")
+	ErrLockerLocked    = errors.New("locker: cannot acquire lock, already locked")
+	ErrLockerDestroyed = errors.New("locker: cannot acquire lock, locker destroyed")
 )
 
 type Locker struct {

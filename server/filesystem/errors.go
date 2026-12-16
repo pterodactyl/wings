@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 type ErrorCode string
@@ -45,9 +45,9 @@ type Error struct {
 // newFilesystemError returns a new error instance with a stack trace associated.
 func newFilesystemError(code ErrorCode, err error) error {
 	if err != nil {
-		return errors.WithStackDepth(&Error{code: code, err: err}, 1)
+		return &Error{code: code, err: err}
 	}
-	return errors.WithStackDepth(&Error{code: code}, 1)
+	return &Error{code: code}
 }
 
 // Code returns the ErrorCode for this specific error instance.
@@ -127,7 +127,7 @@ func IsErrorCode(err error, code ErrorCode) bool {
 
 // NewBadPathResolution returns a new BadPathResolution error.
 func NewBadPathResolution(path string, resolved string) error {
-	return errors.WithStackDepth(&Error{code: ErrCodePathResolution, path: path, resolved: resolved}, 1)
+	return &Error{code: ErrCodePathResolution, path: path, resolved: resolved}
 }
 
 // mapRootError translates os.Root containment errors into a Filesystem
@@ -138,12 +138,12 @@ func mapRootError(p string, err error) error {
 		return nil
 	}
 	if strings.Contains(err.Error(), "path escapes from parent") {
-		return errors.WithStackDepth(&Error{
+		return &Error{
 			code:     ErrCodePathResolution,
 			path:     p,
 			resolved: p,
 			err:      err,
-		}, 1)
+		}
 	}
 	return err
 }
@@ -155,5 +155,5 @@ func wrapError(err error, resolved string) error {
 	if err == nil || IsFilesystemError(err) {
 		return err
 	}
-	return errors.WithStackDepth(&Error{code: ErrCodeUnknownError, err: err, resolved: resolved}, 1)
+	return &Error{code: ErrCodeUnknownError, err: err, resolved: resolved}
 }

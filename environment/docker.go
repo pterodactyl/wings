@@ -2,13 +2,13 @@ package environment
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 
-	"emperror.dev/errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -19,7 +19,7 @@ import (
 var dockerClient = sync.OnceValues(func() (*client.Client, error) {
 	cli, err := client.New(client.FromEnv)
 	if err != nil {
-		return nil, errors.Wrap(err, "environment/docker: could not create client")
+		return nil, fmt.Errorf("environment/docker: could not create client: %w", err)
 	}
 	return cli, nil
 })
@@ -76,13 +76,13 @@ func ipamConfig(subnet, gateway string) (network.IPAMConfig, error) {
 	var cfg network.IPAMConfig
 	prefix, err := netip.ParsePrefix(strings.TrimSpace(subnet))
 	if err != nil {
-		return cfg, errors.Wrapf(err, "invalid subnet %q", subnet)
+		return cfg, fmt.Errorf("invalid subnet %q: %w", subnet, err)
 	}
 	cfg.Subnet = prefix
 	if gw := strings.TrimSpace(gateway); gw != "" {
 		addr, err := netip.ParseAddr(gw)
 		if err != nil {
-			return cfg, errors.Wrapf(err, "invalid gateway %q", gateway)
+			return cfg, fmt.Errorf("invalid gateway %q: %w", gateway, err)
 		}
 		cfg.Gateway = addr
 	}

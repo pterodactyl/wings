@@ -2,9 +2,8 @@ package events
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
-
-	"emperror.dev/errors"
 
 	"github.com/pterodactyl/wings/system"
 )
@@ -48,7 +47,7 @@ func (b *Bus) Publish(topic string, data interface{}) {
 
 	enc, err := json.Marshal(Event{Topic: topic, Data: data})
 	if err != nil {
-		panic(errors.WithStack(err))
+		panic(err)
 	}
 	b.Push(enc)
 }
@@ -65,7 +64,7 @@ func MustDecode(data []byte) (e Event) {
 // DecodeTo decodes a byte slice of event data into the given interface.
 func DecodeTo(data []byte, v interface{}) error {
 	if err := json.Unmarshal(data, &v); err != nil {
-		return errors.Wrap(err, "events: failed to decode byte slice")
+		return fmt.Errorf("events: failed to decode byte slice: %w", err)
 	}
 	return nil
 }

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/creasty/defaults"
 	"github.com/google/uuid"
 
@@ -97,10 +97,10 @@ func New(client remote.Client) (*Server, error) {
 		},
 	}
 	if err := defaults.Set(&s); err != nil {
-		return nil, errors.Wrap(err, "server: could not set default values for struct")
+		return nil, fmt.Errorf("server: could not set default values for struct: %w", err)
 	}
 	if err := defaults.Set(&s.cfg); err != nil {
-		return nil, errors.Wrap(err, "server: could not set defaults for server configuration")
+		return nil, fmt.Errorf("server: could not set defaults for server configuration: %w", err)
 	}
 	s.resources.State = system.NewAtomicString(environment.ProcessOfflineState)
 	return &s, nil
@@ -192,11 +192,11 @@ func (s *Server) Sync() error {
 		if err := remote.AsRequestError(err); err != nil && err.StatusCode() == http.StatusNotFound {
 			return &serverDoesNotExist{}
 		}
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	if err := s.SyncWithConfiguration(cfg); err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	// Update the disk space limits for the server whenever the configuration for
@@ -229,7 +229,7 @@ func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) e
 		CrashDetectionEnabled: config.Get().System.CrashDetection.CrashDetectionEnabled,
 	}
 	if err := json.Unmarshal(cfg.Settings, &c); err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	// Only accept a UUID from the Panel, and never allow it to change once the
@@ -323,13 +323,13 @@ func (s *Server) EnsureDataDirectoryExists() error {
 		if errors.Is(err, os.ErrNotExist) {
 			s.Log().Debug("server: creating root directory and setting permissions")
 			if err := os.MkdirAll(s.fs.Path(), 0o700); err != nil {
-				return errors.WithStack(err)
+				return err
 			}
 			if err := s.fs.Chown("/"); err != nil {
 				s.Log().Warn("server: failed to chown server data directory", "error", err)
 			}
 		} else {
-			return errors.WrapIf(err, "server: failed to stat server root directory")
+			return fmt.Errorf("server: failed to stat server root directory: %w", err)
 		}
 	}
 	return nil

@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"sync"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 var (
@@ -31,7 +31,7 @@ func FirstNotEmpty(v ...string) string {
 func MustInt(v string) int {
 	i, err := strconv.Atoi(v)
 	if err != nil {
-		panic(errors.Wrap(err, "system/utils: could not parse int"))
+		panic(fmt.Errorf("system/utils: could not parse int: %w", err))
 	}
 	return i
 }

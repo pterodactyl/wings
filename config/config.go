@@ -17,7 +17,7 @@ import (
 	"text/template"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/acobaugh/osrelease"
 	"github.com/creasty/defaults"
 	"go.yaml.in/yaml/v3"
@@ -825,9 +825,12 @@ func EnableLogRotation() error {
 
 	if err := t.Execute(f, _config.System); err != nil {
 		_ = f.Close()
-		return errors.Wrap(err, "config: failed to write logrotate to disk")
+		return fmt.Errorf("config: failed to write logrotate to disk: %w", err)
 	}
-	return errors.Wrap(f.Close(), "config: failed to close logrotate configuration file")
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("config: failed to close logrotate configuration file: %w", err)
+	}
+	return nil
 }
 
 // GetStatesPath returns the location of the JSON file that tracks server states.
@@ -849,7 +852,7 @@ func ConfigureTimezone() error {
 		b, err := os.ReadFile("/etc/timezone")
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return errors.WithMessage(err, "config: failed to open timezone file")
+				return fmt.Errorf("config: failed to open timezone file: %w", err)
 			}
 
 			_config.System.Timezone = "UTC"
@@ -877,9 +880,10 @@ func ConfigureTimezone() error {
 	}
 
 	_config.System.Timezone = regexp.MustCompile(`(?i)[^a-z_/]+`).ReplaceAllString(_config.System.Timezone, "")
-	_, err := time.LoadLocation(_config.System.Timezone)
-
-	return errors.WithMessage(err, fmt.Sprintf("the supplied timezone %s is invalid", _config.System.Timezone))
+	if _, err := time.LoadLocation(_config.System.Timezone); err != nil {
+		return fmt.Errorf("the supplied timezone %s is invalid: %w", _config.System.Timezone, err)
+	}
+	return nil
 }
 
 // Gets the system release name.

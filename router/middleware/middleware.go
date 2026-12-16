@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -58,7 +57,7 @@ func AttachApiClient(client remote.Client) gin.HandlerFunc {
 // at the time it is called the stack will be attached.
 func CaptureAndAbort(c *gin.Context, err error) {
 	c.Abort()
-	_ = c.Error(errors.WithStackDepthIf(err, 1))
+	_ = c.Error(err)
 }
 
 // CaptureErrors is custom handler function allowing for errors bubbled up by

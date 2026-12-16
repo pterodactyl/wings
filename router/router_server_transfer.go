@@ -2,11 +2,12 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/environment"
@@ -63,7 +64,7 @@ func postServerTransfer(c *gin.Context) {
 			false,
 		); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
 			s.SetTransferring(false)
-			middleware.CaptureAndAbort(c, errors.Wrap(err, "failed to stop server for transfer"))
+			middleware.CaptureAndAbort(c, fmt.Errorf("failed to stop server for transfer: %w", err))
 			return
 		}
 	}

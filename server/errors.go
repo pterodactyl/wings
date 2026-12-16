@@ -1,7 +1,7 @@
 package server
 
 import (
-	"emperror.dev/errors"
+	"errors"
 )
 
 var (
