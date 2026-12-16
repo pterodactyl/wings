@@ -1,20 +1,48 @@
 package sftp
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
 
+	"github.com/pterodactyl/wings/config"
+	"github.com/pterodactyl/wings/internal/database"
+	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/server/filesystem"
 )
+
+var sftpDBOnce sync.Once
+
+func ensureSFTPTestDB(t *testing.T) {
+	t.Helper()
+	sftpDBOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wings-sftp-test-db-")
+		if err != nil {
+			panic(err)
+		}
+		config.Set(&config.Configuration{
+			AuthenticationToken: "abc",
+			System: config.SystemConfiguration{
+				RootDirectory:     dir,
+				DiskCheckInterval: 150,
+			},
+		})
+		if err := database.Initialize(); err != nil {
+			panic(err)
+		}
+	})
+}
 
 type writeAtFunc func([]byte, int64) (int, error)
 
@@ -326,5 +354,200 @@ func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
 		if st.ModTime().Unix() != 1700000000 {
 			t.Fatalf("expected %s mtime to be updated to 1700000000, got %d", tc.rel, st.ModTime().Unix())
 		}
+	}
+}
+
+func newTestSFTPHandler(t *testing.T, diskLimit int64, ro bool, perms ...string) (*Handler, *server.Server, string) {
+	t.Helper()
+	setSessionTestConfig(t)
+
+	root := t.TempDir()
+	fsys, err := filesystem.New(root, diskLimit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{
+		server:      srv,
+		fs:          fsys,
+		events:      &eventHandler{server: srv.ID(), user: "user-1", ip: "127.0.0.1"},
+		permissions: perms,
+		logger:      log.WithField("test", t.Name()),
+		ro:          ro,
+	}
+	return h, srv, root
+}
+
+func TestHandlerReadOnlyRejectsMutations(t *testing.T) {
+	h, _, root := newTestSFTPHandler(t, 0, true, "*")
+	if err := os.WriteFile(filepath.Join(root, "existing.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reads and listings must still succeed in read-only mode.
+	r, err := h.Fileread(&pkgsftp.Request{Filepath: "/existing.txt"})
+	if err != nil {
+		t.Fatalf("expected Fileread to succeed in read-only mode, got %v", err)
+	}
+	_ = r.(io.Closer).Close()
+
+	l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
+	if err != nil {
+		t.Fatalf("expected Filelist(List) to succeed in read-only mode, got %v", err)
+	}
+	_ = l.(io.Closer).Close()
+
+	if _, err := h.Filelist(&pkgsftp.Request{Method: "Stat", Filepath: "/existing.txt"}); err != nil {
+		t.Fatalf("expected Filelist(Stat) to succeed in read-only mode, got %v", err)
+	}
+
+	// Write and all mutating commands must fail with OpUnsupported.
+	if _, err := h.Filewrite(&pkgsftp.Request{Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxOpUnsupported) {
+		t.Fatalf("expected Filewrite to return OpUnsupported, got %v", err)
+	}
+	for _, req := range []*pkgsftp.Request{
+		{Method: "Setstat", Filepath: "/existing.txt"},
+		{Method: "Rename", Filepath: "/existing.txt", Target: "/moved.txt"},
+		{Method: "Mkdir", Filepath: "/newdir"},
+		{Method: "Remove", Filepath: "/existing.txt"},
+		{Method: "Rmdir", Filepath: "/newdir"},
+		{Method: "Symlink", Filepath: "/existing.txt", Target: "/link.txt"},
+	} {
+		if err := h.Filecmd(req); !errors.Is(err, pkgsftp.ErrSSHFxOpUnsupported) {
+			t.Fatalf("expected Filecmd(%s) in read-only mode to return OpUnsupported, got %v", req.Method, err)
+		}
+	}
+}
+
+func TestHandlerPermissionMatrix(t *testing.T) {
+	t.Run("each operation requires its matching permission", func(t *testing.T) {
+		h, _, root := newTestSFTPHandler(t, 0, false) // no permissions
+		if err := os.WriteFile(filepath.Join(root, "existing.txt"), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Filelist requires PermissionFileRead
+		if _, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected List without %s to be denied, got %v", PermissionFileRead, err)
+		}
+		if _, err := h.Filelist(&pkgsftp.Request{Method: "Stat", Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Stat without %s to be denied, got %v", PermissionFileRead, err)
+		}
+
+		// Fileread requires PermissionFileReadContent
+		h.permissions = []string{PermissionFileRead}
+		if _, err := h.Fileread(&pkgsftp.Request{Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Fileread without %s to be denied, got %v", PermissionFileReadContent, err)
+		}
+
+		// Creating a new file requires PermissionFileCreate (update alone is not enough)
+		h.permissions = []string{PermissionFileUpdate}
+		if _, err := h.Filewrite(&pkgsftp.Request{Filepath: "/brand-new.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected new Filewrite without %s to be denied, got %v", PermissionFileCreate, err)
+		}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Mkdir", Filepath: "/newdir"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Mkdir without %s to be denied, got %v", PermissionFileCreate, err)
+		}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Symlink", Filepath: "/existing.txt", Target: "/link"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Symlink without %s to be denied, got %v", PermissionFileCreate, err)
+		}
+
+		// Updating an existing file / renaming / setstat requires PermissionFileUpdate (create alone is not enough)
+		h.permissions = []string{PermissionFileCreate}
+		if _, err := h.Filewrite(&pkgsftp.Request{Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected existing Filewrite without %s to be denied, got %v", PermissionFileUpdate, err)
+		}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Rename", Filepath: "/existing.txt", Target: "/renamed.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Rename without %s to be denied, got %v", PermissionFileUpdate, err)
+		}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Setstat", Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Setstat without %s to be denied, got %v", PermissionFileUpdate, err)
+		}
+
+		// Removing files/dirs requires PermissionFileDelete
+		h.permissions = []string{PermissionFileCreate, PermissionFileUpdate}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Remove", Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Remove without %s to be denied, got %v", PermissionFileDelete, err)
+		}
+		if err := h.Filecmd(&pkgsftp.Request{Method: "Rmdir", Filepath: "/dir"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected Rmdir without %s to be denied, got %v", PermissionFileDelete, err)
+		}
+	})
+
+	t.Run("suspended server denies wildcard access", func(t *testing.T) {
+		h, srv, root := newTestSFTPHandler(t, 0, false, "*")
+		if err := os.WriteFile(filepath.Join(root, "existing.txt"), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		settings, err := json.Marshal(map[string]any{
+			"uuid":      "11111111-1111-4111-8111-111111111111",
+			"suspended": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.SyncWithConfiguration(remote.ServerConfigurationResponse{
+			Settings:             settings,
+			ProcessConfiguration: &remote.ProcessConfiguration{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected suspended server List to be denied, got %v", err)
+		}
+		if _, err := h.Fileread(&pkgsftp.Request{Filepath: "/existing.txt"}); !errors.Is(err, pkgsftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("expected suspended server Fileread to be denied, got %v", err)
+		}
+	})
+}
+
+func TestQuotaExceededMapsToSSHQuotaExceededOverWire(t *testing.T) {
+	ensureSFTPTestDB(t)
+
+	// Limit disk to 4 KiB; writing more must return SSH_FX_QUOTA_EXCEEDED (15)
+	// over the real SFTP wire protocol via fxErr.As.
+	h, _, _ := newTestSFTPHandler(t, 4096, false, "*")
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	rs := pkgsftp.NewRequestServer(serverConn, h.Handlers())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = rs.Serve()
+	}()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = rs.Close()
+		<-serveDone
+	})
+
+	client, err := pkgsftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatalf("failed to create SFTP client pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	f, err := client.Create("/big.bin")
+	if err != nil {
+		t.Fatalf("failed to create file over SFTP: %v", err)
+	}
+	_, writeErr := f.Write(bytes.Repeat([]byte("a"), 8192))
+	_ = f.Close()
+
+	var statusErr *pkgsftp.StatusError
+	if !errors.As(writeErr, &statusErr) {
+		t.Fatalf("expected *sftp.StatusError from quota write, got %T: %v", writeErr, writeErr)
+	}
+	if statusErr.Code != uint32(ErrSSHQuotaExceeded) {
+		t.Fatalf("expected SSH_FX_QUOTA_EXCEEDED (%d), got status code %d (%v)", uint32(ErrSSHQuotaExceeded), statusErr.Code, statusErr)
 	}
 }

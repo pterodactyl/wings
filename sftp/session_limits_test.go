@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/pterodactyl/wings/config"
+	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/server/filesystem"
 )
@@ -374,4 +376,81 @@ func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
 	l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
 	require.NoError(t, err, "closing a directory handle should free a slot")
 	handles[0] = l.(io.Closer)
+}
+
+type fakeConnMetadata struct {
+	user string
+}
+
+func (f fakeConnMetadata) User() string          { return f.user }
+func (f fakeConnMetadata) SessionID() []byte     { return []byte("session-id") }
+func (f fakeConnMetadata) ClientVersion() []byte { return []byte("SSH-2.0-test") }
+func (f fakeConnMetadata) ServerVersion() []byte { return []byte("SSH-2.0-wings") }
+func (f fakeConnMetadata) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}
+}
+func (f fakeConnMetadata) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2022}
+}
+
+func TestMakeCredentialsRequestRejectsInvalidUsernames(t *testing.T) {
+	// Manager has nil Panel client; if validation ever falls through to
+	// ValidateSftpCredentials, the test will panic instead of passing.
+	c := &SFTPServer{manager: server.NewEmptyManager(nil)}
+
+	invalidUsers := []string{
+		"",
+		"alice",
+		"alice.1234",
+		"alice.123456789",
+		".12345678",
+		"alice.1234567!",
+		strings.Repeat("a", maxUsernameLen) + ".12345678",
+	}
+
+	for _, user := range invalidUsers {
+		_, err := c.makeCredentialsRequest(fakeConnMetadata{user: user}, remote.SftpAuthPassword, "secret")
+		var invalidErr *remote.SftpInvalidCredentialsError
+		require.ErrorAs(t, err, &invalidErr, "expected username %q to be rejected before calling Panel", user)
+	}
+}
+
+func TestNonSessionChannelAndNonSftpSubsystemRejected(t *testing.T) {
+	setSessionTestConfig(t)
+
+	srv, err := server.New(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.Sftp().CancelAll() })
+
+	manager := server.NewEmptyManager(nil)
+	manager.Add(srv)
+	c := &SFTPServer{manager: manager}
+	client := dialSessionHarness(t, startSessionHarness(t, c, srv.ID()))
+
+	// Non-session channel types must be rejected with UnknownChannelType.
+	_, _, err = client.OpenChannel("direct-tcpip", nil)
+	var openErr *ssh.OpenChannelError
+	require.ErrorAs(t, err, &openErr)
+	require.Equal(t, ssh.UnknownChannelType, openErr.Reason)
+
+	// Non-sftp session requests must be replied to with ok=false.
+	ch, reqs, err := client.OpenChannel("session", nil)
+	require.NoError(t, err)
+	go ssh.DiscardRequests(reqs)
+	t.Cleanup(func() { _ = ch.Close() })
+
+	ok, err := ch.SendRequest("shell", true, nil)
+	require.NoError(t, err)
+	require.False(t, ok, "expected shell request to be rejected")
+
+	ok, err = ch.SendRequest("exec", true, []byte{0, 0, 0, 2, 'l', 's'})
+	require.NoError(t, err)
+	require.False(t, ok, "expected exec request to be rejected")
+
+	var badSubsys []byte
+	badSubsys = binary.BigEndian.AppendUint32(badSubsys, uint32(len("scp")))
+	badSubsys = append(badSubsys, "scp"...)
+	ok, err = ch.SendRequest("subsystem", true, badSubsys)
+	require.NoError(t, err)
+	require.False(t, ok, "expected non-sftp subsystem request to be rejected")
 }

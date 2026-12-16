@@ -150,3 +150,119 @@ func TestUserRevocationIsScopedToServerAndUser(t *testing.T) {
 		}
 	}
 }
+
+func TestWebsocketPayloadHasPermission(t *testing.T) {
+	issuedAt := time.Now().Add(-time.Minute)
+	resetDenylistState(t, issuedAt.Add(-time.Minute))
+
+	wildcard := &WebsocketPayload{
+		Payload:     jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt), JWTID: "jti-wildcard"},
+		ServerUUID:  "server",
+		UserUUID:    "user",
+		Permissions: []string{"*"},
+	}
+
+	if !wildcard.HasPermission("control.console") {
+		t.Fatal("expected wildcard token to grant regular permission")
+	}
+	if !wildcard.HasPermission("control.start") {
+		t.Fatal("expected wildcard token to grant regular control permission")
+	}
+	for _, adminPerm := range []string{"admin.websocket.errors", "admin.websocket.install", "admin.websocket.transfer"} {
+		if wildcard.HasPermission(adminPerm) {
+			t.Fatalf("expected wildcard token not to grant %s", adminPerm)
+		}
+	}
+
+	admin := &WebsocketPayload{
+		Payload:     jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt), JWTID: "jti-admin"},
+		ServerUUID:  "server",
+		UserUUID:    "user",
+		Permissions: []string{"admin.websocket.errors"},
+	}
+	if !admin.HasPermission("admin.websocket.errors") {
+		t.Fatal("expected explicit admin permission to be granted")
+	}
+	if admin.HasPermission("admin.websocket.install") {
+		t.Fatal("expected ungranted admin permission to be denied")
+	}
+
+	DenyForServer("server", "user")
+	if wildcard.HasPermission("control.console") {
+		t.Fatal("expected revoked wildcard token to be denied")
+	}
+	if admin.HasPermission("admin.websocket.errors") {
+		t.Fatal("expected revoked explicit admin token to be denied")
+	}
+}
+
+func TestDenyJTIAndSweepDenylists(t *testing.T) {
+	now := time.Now()
+	resetDenylistState(t, now.Add(-48*time.Hour))
+	origLastSweep := denylistLastSweep.Swap(0)
+	t.Cleanup(func() { denylistLastSweep.Store(origLastSweep) })
+
+	DenyJTI("revoked-jti")
+	revokedAtVal, ok := denylist.Load("revoked-jti")
+	if !ok {
+		t.Fatal("expected DenyJTI to record entry")
+	}
+	revokedAt := revokedAtVal.(time.Time)
+
+	oldPayload := &WebsocketPayload{
+		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt), JWTID: "revoked-jti"},
+		ServerUUID: "server",
+		UserUUID:   "user",
+	}
+	if !oldPayload.Denylisted() {
+		t.Fatal("expected token issued at JTI revocation time to be denied")
+	}
+
+	reissuedPayload := &WebsocketPayload{
+		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt.Add(time.Second)), JWTID: "revoked-jti"},
+		ServerUUID: "server",
+		UserUUID:   "user",
+	}
+	if reissuedPayload.Denylisted() {
+		t.Fatal("expected token issued after JTI revocation time to be allowed")
+	}
+
+	otherPayload := &WebsocketPayload{
+		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt), JWTID: "other-jti"},
+		ServerUUID: "server",
+		UserUUID:   "user",
+	}
+	if otherPayload.Denylisted() {
+		t.Fatal("expected unrelated JTI to be allowed")
+	}
+
+	// Seed expired and fresh entries in both maps and trigger a sweep.
+	sweepTime := now.Add(2 * time.Hour)
+	denylist.Store("expired-jti", sweepTime.Add(-denylistRetention-time.Minute))
+	denylist.Store("fresh-jti", sweepTime.Add(-time.Hour))
+	userDenylist.Store("s:expired-user", sweepTime.Add(-denylistRetention-time.Minute))
+	userDenylist.Store("s:fresh-user", sweepTime.Add(-time.Hour))
+
+	denylistLastSweep.Store(0)
+	sweepDenylists(sweepTime)
+
+	if _, exists := denylist.Load("expired-jti"); exists {
+		t.Fatal("expected expired JTI entry to be swept")
+	}
+	if _, exists := denylist.Load("fresh-jti"); !exists {
+		t.Fatal("expected fresh JTI entry to be retained")
+	}
+	if _, exists := userDenylist.Load("s:expired-user"); exists {
+		t.Fatal("expected expired user denylist entry to be swept")
+	}
+	if _, exists := userDenylist.Load("s:fresh-user"); !exists {
+		t.Fatal("expected fresh user denylist entry to be retained")
+	}
+
+	// A second sweep within denylistSweepInterval should be skipped.
+	denylist.Store("skipped-sweep-jti", sweepTime.Add(-denylistRetention-time.Hour))
+	sweepDenylists(sweepTime.Add(denylistSweepInterval / 2))
+	if _, exists := denylist.Load("skipped-sweep-jti"); !exists {
+		t.Fatal("expected sweep within interval to be throttled")
+	}
+}
