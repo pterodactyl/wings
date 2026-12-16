@@ -132,3 +132,90 @@ func TestConfigurationFileKeepsReplacementsWithNumericMatch(t *testing.T) {
 		t.Fatalf("expected both replacements to survive decoding, got %d", len(f.Replace))
 	}
 }
+
+func TestSetAtPathwayWritesFractionalNumbersAsNumbers(t *testing.T) {
+	cases := []struct {
+		name        string
+		document    string
+		replacement string
+		value       string
+		path        string
+		want        string
+	}{
+		{
+			name:        "float replaces an integer",
+			document:    `{"BuildCostModifier":1}`,
+			replacement: `{"match":"BuildCostModifier","replace_with":"{{server.build.env.BUILD_COST_MODIFIER}}"}`,
+			value:       "1.5",
+			path:        "BuildCostModifier",
+			want:        "1.5",
+		},
+		{
+			name:        "trailing zeros are preserved as supplied",
+			document:    `{"a":1}`,
+			replacement: `{"match":"a","replace_with":"1.20"}`,
+			value:       "1.20",
+			path:        "a",
+			want:        "1.20",
+		},
+		{
+			name:        "negative float",
+			document:    `{"a":1}`,
+			replacement: `{"match":"a","replace_with":"-0.25"}`,
+			value:       "-0.25",
+			path:        "a",
+			want:        "-0.25",
+		},
+		{
+			name:        "non-numeric values still become strings",
+			document:    `{"motd":1}`,
+			replacement: `{"match":"motd","replace_with":"{{server.build.env.MOTD}}"}`,
+			value:       "Welcome 1.5",
+			path:        "motd",
+			want:        `"Welcome 1.5"`,
+		},
+		{
+			name:        "a malformed number stays a string",
+			document:    `{"a":1}`,
+			replacement: `{"match":"a","replace_with":"1.5.0"}`,
+			value:       "1.5.0",
+			path:        "a",
+			want:        `"1.5.0"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := gabs.ParseJSON([]byte(tc.document))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfr := replacement(t, tc.replacement)
+			if err := cfr.SetAtPathway(c, cfr.Match, tc.value); err != nil {
+				t.Fatalf("SetAtPathway: %v", err)
+			}
+			if got := c.Path(tc.path).String(); got != tc.want {
+				t.Fatalf("got %s, want %s (full document: %s)", got, tc.want, c.String())
+			}
+		})
+	}
+}
+
+func TestSetAtPathwayKeepsLargeIntegerStrings(t *testing.T) {
+	c, err := gabs.ParseJSON([]byte(`{"id":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wider than int64: strconv.Atoi fails, and it must not silently become a
+	// floating point number that games read back at reduced precision.
+	const wide = "123456789012345678901234567890"
+	cfr := replacement(t, `{"match":"id","replace_with":"`+wide+`"}`)
+	if err := cfr.SetAtPathway(c, cfr.Match, wide); err != nil {
+		t.Fatalf("SetAtPathway: %v", err)
+	}
+	if got := c.Path("id").String(); got != `"`+wide+`"` {
+		t.Fatalf("got %s, want the value to stay a string", got)
+	}
+}
