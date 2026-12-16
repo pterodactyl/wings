@@ -166,3 +166,34 @@ func TestSetStateIfDoesNotOverwriteStoppingState(t *testing.T) {
 		t.Fatalf("expected state to become running, got %s", got)
 	}
 }
+
+func TestClearStreamAndCloseStreamLifecycle(t *testing.T) {
+	c1, r1 := net.Pipe()
+	c2, r2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = r1.Close()
+		_ = c2.Close()
+		_ = r2.Close()
+	})
+
+	s1 := &types.HijackedResponse{Conn: c1}
+	s2 := &types.HijackedResponse{Conn: c2}
+	e := &Environment{meta: &Metadata{}, st: system.NewAtomicString(environment.ProcessRunningState)}
+	e.SetStream(s2)
+
+	// Clearing a stale stream pointer must leave the active stream untouched.
+	e.clearStream(s1)
+	if !e.IsAttached() {
+		t.Fatal("expected active stream to remain attached when clearing a different stream")
+	}
+
+	// Closing detaches the active stream and closes its underlying connection.
+	e.closeStream()
+	if e.IsAttached() {
+		t.Fatal("expected stream to be detached after closeStream")
+	}
+	if _, err := r2.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected underlying pipe to be closed by closeStream")
+	}
+}

@@ -62,11 +62,20 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 
 	// Set the stream again with the container.
-	if st, err := e.client.ContainerAttach(ctx, e.Id, opts); err != nil {
+	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
+	if err != nil {
 		return errors.WrapIf(err, "environment/docker: error while attaching to container")
-	} else {
-		e.SetStream(&st)
 	}
+
+	stream := &st
+	e.mu.Lock()
+	if e.stream != nil {
+		e.mu.Unlock()
+		stream.Close()
+		return nil
+	}
+	e.stream = stream
+	e.mu.Unlock()
 
 	go func() { //nolint:gosec // polling intentionally outlives ctx, see below
 		// Don't use the context provided to the function, that'll cause the polling to
@@ -74,9 +83,9 @@ func (e *Environment) Attach(ctx context.Context) error {
 		// function is to avoid a hang situation when trying to attach to a container.
 		pollCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		defer e.stream.Close()
+		defer stream.Close()
 		defer func() {
-			e.SetStream(nil)
+			e.clearStream(stream)
 			// The stream can end without the container stopping, in which case it is
 			// attached to again rather than treating the server as stopped.
 			if e.reattach() {
@@ -95,11 +104,13 @@ func (e *Environment) Attach(ctx context.Context) error {
 			}
 		}()
 
-		if err := system.ScanReader(e.stream.Reader, func(v []byte) {
+		if err := system.ScanReader(stream.Reader, func(v []byte) {
 			e.logCallbackMx.Lock()
 			defer e.logCallbackMx.Unlock()
-			e.logCallback(v)
-		}); err != nil && err != io.EOF {
+			if e.logCallback != nil {
+				e.logCallback(v)
+			}
+		}); err != nil && !errors.Is(err, io.EOF) {
 			log.WithField("error", err).WithField("container_id", e.Id).Warn("error processing scanner line in console output")
 			return
 		}

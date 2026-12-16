@@ -104,6 +104,27 @@ func (e *Environment) SetStream(s *types.HijackedResponse) {
 	e.mu.Unlock()
 }
 
+// clearStream clears e.stream only if it still points to target, avoiding
+// clearing a newer stream set by a subsequent Attach.
+func (e *Environment) clearStream(target *types.HijackedResponse) {
+	e.mu.Lock()
+	if e.stream == target {
+		e.stream = nil
+	}
+	e.mu.Unlock()
+}
+
+// closeStream detaches and closes the currently attached stream, if any.
+func (e *Environment) closeStream() {
+	e.mu.Lock()
+	stream := e.stream
+	e.stream = nil
+	e.mu.Unlock()
+	if stream != nil {
+		stream.Close()
+	}
+}
+
 // IsAttached determines if this process is currently attached to the
 // container instance by checking if the stream is nil or not.
 func (e *Environment) IsAttached() bool {
@@ -148,6 +169,9 @@ func (e *Environment) IsRunning(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if c.State == nil {
+		return false, nil
+	}
 	return c.State.Running, nil
 }
 
@@ -169,6 +193,9 @@ func (e *Environment) ExitState() (uint32, bool, error) {
 			return 1, false, nil
 		}
 		return 0, false, errors.WrapIf(err, "environment/docker: failed to inspect container")
+	}
+	if c.State == nil {
+		return 1, false, nil
 	}
 	return uint32(c.State.ExitCode), c.State.OOMKilled, nil
 }

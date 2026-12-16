@@ -75,7 +75,7 @@ func (e *Environment) Start(ctx context.Context) error {
 		}
 	} else {
 		// If the server is running update our internal state and continue on with the attach.
-		if c.State.Running {
+		if c.State != nil && c.State.Running {
 			e.SetState(environment.ProcessRunningState)
 			e.applyCpuBurst(ctx)
 
@@ -122,6 +122,7 @@ func (e *Environment) Start(ctx context.Context) error {
 	}
 
 	if err := e.client.ContainerStart(actx, e.Id, container.StartOptions{}); err != nil {
+		e.closeStream()
 		return errors.WrapIf(err, "environment/docker: failed to start container")
 	}
 
@@ -215,20 +216,8 @@ func (e *Environment) Stop(ctx context.Context) error {
 // through since we don't want to prevent termination of the server instance
 // just because the context.WithTimeout() has expired.
 func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, terminate bool) error {
-	tctx, cancel := context.WithTimeout(context.Background(), duration)
+	tctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-
-	// If the parent context is canceled, abort the timed context for termination.
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-tctx.Done():
-			// When the timed context is canceled, terminate this routine since we no longer
-			// need to worry about the parent routine being canceled.
-			break
-		}
-	}()
 
 	doTermination := func(s string) error {
 		e.log().WithField("step", s).WithField("duration", duration).Warn("container stop did not complete in time, terminating process...")
@@ -302,7 +291,7 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 		return errors.WithStack(err)
 	}
 
-	if !c.State.Running {
+	if c.State == nil || !c.State.Running {
 		// If the container is not running, but we're not already in a stopped state go ahead
 		// and update things to indicate we should be completely stopped now. Set to stopping
 		// first so crash detection is not triggered.

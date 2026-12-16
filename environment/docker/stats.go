@@ -20,7 +20,7 @@ func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, errors.Wrap(err, "environment: could not inspect container")
 	}
-	if !ins.State.Running {
+	if ins.State == nil || !ins.State.Running {
 		return 0, nil
 	}
 	started, err := time.Parse(time.RFC3339, ins.State.StartedAt)
@@ -59,7 +59,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 		default:
 			var v container.StatsResponse
 			if err := dec.Decode(&v); err != nil {
-				if err != io.EOF && !errors.Is(err, context.Canceled) {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
 					e.log().WithField("error", err).Warn("error while processing Docker stats output for container")
 				} else {
 					e.log().Debug("io.EOF encountered during stats decode, stopping polling...")
