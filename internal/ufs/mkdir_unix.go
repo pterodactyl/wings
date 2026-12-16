@@ -46,8 +46,11 @@ func (fs *UnixFS) mkdirAll(name string, mode FileMode) ([]string, error) {
 		}
 		return nil, &PathError{Op: "mkdir", Path: name, Err: ErrNotDirectory}
 	}
-	if errors.Is(err, unix.ENAMETOOLONG) || errors.Is(err, ErrBadPathResolution) {
+	if errors.Is(err, unix.ENAMETOOLONG) {
 		return nil, err
+	}
+	if errors.Is(err, ErrBadPathResolution) {
+		return nil, &PathError{Op: "mkdir", Path: name, Err: ErrNotDirectory}
 	}
 
 	// Slow path: make sure parent exists and then call Mkdir for path.
