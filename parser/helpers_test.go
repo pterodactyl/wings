@@ -2,10 +2,10 @@ package parser
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
-	"github.com/Jeffail/gabs/v2"
-	"github.com/buger/jsonparser"
+	"github.com/tidwall/gjson"
 )
 
 func replacement(t *testing.T, raw string) ConfigurationFileReplacement {
@@ -80,16 +80,12 @@ func TestSetAtPathway(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := gabs.ParseJSON([]byte(tc.document))
-			if err != nil {
-				t.Fatal(err)
-			}
-
 			cfr := replacement(t, tc.replacement)
-			if err := cfr.SetAtPathway(c, cfr.Match, tc.value); err != nil {
+			out, err := cfr.SetAtPathway([]byte(tc.document), cfr.Match, tc.value)
+			if err != nil {
 				t.Fatalf("SetAtPathway: %v", err)
 			}
-			if got := c.Path(tc.path).String(); got != tc.want {
+			if got := gjson.GetBytes(out, tc.path).Raw; got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
 		})
@@ -97,13 +93,13 @@ func TestSetAtPathway(t *testing.T) {
 }
 
 func TestSetAtPathwayRegexOnMissingKey(t *testing.T) {
-	c, _ := gabs.ParseJSON([]byte(`{"servers":{}}`))
 	cfr := replacement(t, `{"match":"servers.lobby.address","if_value":"regex:^localhost","replace_with":"10.0.0.5"}`)
 
-	if err := cfr.SetAtPathway(c, cfr.Match, "10.0.0.5"); err != gabs.ErrNotFound {
-		t.Fatalf("expected gabs.ErrNotFound for a missing key, got %v", err)
+	out, err := cfr.SetAtPathway([]byte(`{"servers":{}}`), cfr.Match, "10.0.0.5")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for a missing key, got %v", err)
 	}
-	if c.ExistsP("servers.lobby.address") {
+	if gjson.GetBytes(out, "servers.lobby.address").Exists() {
 		t.Fatal("a regex replacement must not create a missing key")
 	}
 }
@@ -117,7 +113,7 @@ func TestReplacementAcceptsNumericKeys(t *testing.T) {
 	if cfr.IfValue != "true" {
 		t.Fatalf("if_value: got %q", cfr.IfValue)
 	}
-	if cfr.ReplaceWith.Type() != jsonparser.String {
+	if cfr.ReplaceWith.Type() != ValueString {
 		t.Fatalf("replace_with type: got %v", cfr.ReplaceWith.Type())
 	}
 }

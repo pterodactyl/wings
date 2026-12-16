@@ -3,6 +3,7 @@ package docker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -11,7 +12,6 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/buger/jsonparser"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
@@ -571,11 +571,12 @@ func (e *Environment) ensureImageExists(img string) error {
 	scanner := bufio.NewScanner(out)
 
 	for scanner.Scan() {
-		b := scanner.Bytes()
-		status, _ := jsonparser.GetString(b, "status")
-		progress, _ := jsonparser.GetString(b, "progress")
-
-		e.Events().Publish(environment.DockerImagePullStatus, status+" "+progress)
+		var evt struct {
+			Status   string `json:"status"`
+			Progress string `json:"progress"`
+		}
+		_ = json.Unmarshal(scanner.Bytes(), &evt)
+		e.Events().Publish(environment.DockerImagePullStatus, evt.Status+" "+evt.Progress)
 	}
 
 	if err := scanner.Err(); err != nil {

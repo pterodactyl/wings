@@ -5,15 +5,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
 	"github.com/beevik/etree"
-	"github.com/buger/jsonparser"
 	"github.com/magiconair/properties"
-	"go.yaml.in/yaml/v3"
+	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/ini.v1"
 
 	"github.com/pterodactyl/wings/config"
@@ -28,6 +28,18 @@ const (
 	Ini        = "ini"
 	Json       = "json"
 	Xml        = "xml"
+	Toml       = "toml"
+)
+
+// ValueType identifies the JSON scalar type of a ReplaceValue.
+type ValueType int
+
+const (
+	ValueUnknown ValueType = iota
+	ValueString
+	ValueNumber
+	ValueBoolean
+	ValueNull
 )
 
 // maxTextScanTokenSize bounds how large a single line the "file" parser will buffer.
@@ -65,64 +77,81 @@ func xmlDepth(root *etree.Element) int {
 }
 
 type ReplaceValue struct {
-	value     []byte
-	valueType jsonparser.ValueType
+	raw       []byte // original JSON token bytes (e.g. `"foo"`, `42`, `true`, `null`)
+	str       string // unescaped string value for ValueString
+	valueType ValueType
 }
 
-// Value returns the underlying value of the replacement. Be aware that this
-// can include escaped UTF-8 sequences that will need to be handled by the caller
-// in order to avoid accidentally injecting invalid sequences into the running
-// process.
-//
-// For example the expected value may be "§Foo" but you'll be working directly
-// with "\u00a7FOo" for this value. This will cause user pain if not solved since
-// that is clearly not the value they were expecting to be using.
+func parseReplaceValue(raw json.RawMessage) (ReplaceValue, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ReplaceValue{valueType: ValueUnknown}, nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return ReplaceValue{}, err
+		}
+		// Keep raw unquoted contents (matching historical Value() semantics).
+		return ReplaceValue{raw: trimmed[1 : len(trimmed)-1], str: s, valueType: ValueString}, nil
+	case 't', 'f':
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return ReplaceValue{}, err
+		}
+		return ReplaceValue{raw: trimmed, valueType: ValueBoolean}, nil
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return ReplaceValue{raw: trimmed, valueType: ValueNull}, nil
+		}
+		return ReplaceValue{}, errors.New("parser: invalid null token in replace_with")
+	default:
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			var n json.Number
+			if err := json.Unmarshal(trimmed, &n); err != nil {
+				return ReplaceValue{}, err
+			}
+			return ReplaceValue{raw: trimmed, valueType: ValueNumber}, nil
+		}
+		return ReplaceValue{raw: trimmed, valueType: ValueUnknown}, nil
+	}
+}
+
+// Value returns the raw bytes of the replacement (without surrounding JSON quotes
+// for strings).
 func (cv *ReplaceValue) Value() []byte {
-	return cv.value
+	return cv.raw
 }
 
-// Type returns the underlying data type for the Value field.
-func (cv *ReplaceValue) Type() jsonparser.ValueType {
+// Type returns the underlying JSON scalar type for the Value field.
+func (cv *ReplaceValue) Type() ValueType {
 	return cv.valueType
 }
 
-// String returns the value as a string representation. This will automatically
-// handle casting the UTF-8 sequence into the expected value, switching something
-// like "\u00a7Foo" into "§Foo".
+// String returns the replacement value as a decoded Go string.
 func (cv *ReplaceValue) String() string {
 	switch cv.Type() {
-	case jsonparser.String:
-		str, err := jsonparser.ParseString(cv.value)
-		if err != nil {
-			panic(errors.Wrap(err, "parser: could not parse value"))
-		}
-		return str
-	case jsonparser.Null:
+	case ValueString:
+		return cv.str
+	case ValueNull:
 		return "<nil>"
-	case jsonparser.Boolean:
-		return string(cv.value)
-	case jsonparser.Number:
-		return string(cv.value)
+	case ValueBoolean, ValueNumber:
+		return string(cv.raw)
 	default:
 		return "<invalid>"
 	}
 }
 
+// Bytes returns the decoded bytes of the replacement value.
 func (cv *ReplaceValue) Bytes() []byte {
 	switch cv.Type() {
-	case jsonparser.String:
-		var stackbuf [64]byte
-		bU, err := jsonparser.Unescape(cv.value, stackbuf[:])
-		if err != nil {
-			panic(errors.Wrap(err, "parser: could not parse value"))
-		}
-		return bU
-	case jsonparser.Null:
+	case ValueString:
+		return []byte(cv.str)
+	case ValueNull:
 		return []byte("<nil>")
-	case jsonparser.Boolean:
-		return cv.value
-	case jsonparser.Number:
-		return cv.value
+	case ValueBoolean, ValueNumber:
+		return cv.raw
 	default:
 		return []byte("<invalid>")
 	}
@@ -178,24 +207,34 @@ func (f *ConfigurationFile) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ConfigurationFileReplacement defines a single find/replace instance for a
-// given server configuration file.
-// Reads a key as text. The Panel encodes a numeric key such as "25565" as a JSON number,
-// so numbers and booleans are accepted alongside strings.
-func scalarString(data []byte, key string) (string, error) {
-	value, dataType, _, err := jsonparser.Get(data, key)
-	if err != nil {
-		return "", err
-	}
-
-	switch dataType {
-	case jsonparser.String:
-		return jsonparser.ParseString(value)
-	case jsonparser.Number, jsonparser.Boolean:
-		return string(value), nil
-	case jsonparser.Null:
+// scalarString decodes a JSON scalar (string, number, boolean, or null) as text.
+// The Panel encodes numeric keys such as "25565" as JSON numbers.
+func scalarString(raw json.RawMessage, key string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", err
+		}
+		return s, nil
+	case 't', 'f':
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return "", err
+		}
+		return string(trimmed), nil
 	default:
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			var n json.Number
+			if err := json.Unmarshal(trimmed, &n); err != nil {
+				return "", err
+			}
+			return string(trimmed), nil
+		}
 		return "", errors.New("parser: " + key + " must be a string, number, or boolean")
 	}
 }
@@ -206,42 +245,45 @@ type ConfigurationFileReplacement struct {
 	ReplaceWith ReplaceValue `json:"replace_with"`
 }
 
-// UnmarshalJSON handles unmarshaling the JSON representation into a struct that
-// provides more useful data to this functionality.
+// UnmarshalJSON decodes a single find/replace configuration entry.
 func (cfr *ConfigurationFileReplacement) UnmarshalJSON(data []byte) error {
-	m, err := scalarString(data, "match")
-	if err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 
+	matchRaw, ok := fields["match"]
+	if !ok {
+		return errors.New("parser: replacement is missing the \"match\" field")
+	}
+	m, err := scalarString(matchRaw, "match")
+	if err != nil {
+		return err
+	}
 	cfr.Match = m
 
-	iv, err := scalarString(data, "if_value")
-	// We only check keypath here since match & replace_with should be present on all of
-	// them, however if_value is optional.
-	if err != nil && !errors.Is(err, jsonparser.KeyPathNotFoundError) {
-		return err
-	}
-	cfr.IfValue = iv
-
-	rw, dt, _, err := jsonparser.Get(data, "replace_with")
-	if err != nil {
-		if !errors.Is(err, jsonparser.KeyPathNotFoundError) {
-			return err
-		}
-
-		// Okay, likely dealing with someone who forgot to upgrade their eggs, so in
-		// that case, fallback to using the old key which was "value".
-		rw, dt, _, err = jsonparser.Get(data, "value")
+	if ifRaw, ok := fields["if_value"]; ok {
+		iv, err := scalarString(ifRaw, "if_value")
 		if err != nil {
 			return err
 		}
+		cfr.IfValue = iv
 	}
 
-	cfr.ReplaceWith = ReplaceValue{
-		value:     rw,
-		valueType: dt,
+	rwRaw, ok := fields["replace_with"]
+	if !ok {
+		// Fallback to the legacy "value" key for older eggs.
+		rwRaw, ok = fields["value"]
+		if !ok {
+			return errors.New("parser: replacement is missing the \"replace_with\" field")
+		}
 	}
+
+	rv, err := parseReplaceValue(rwRaw)
+	if err != nil {
+		return err
+	}
+	cfr.ReplaceWith = rv
 
 	return nil
 }
@@ -265,8 +307,6 @@ func newTemplatableConfig(c *config.Configuration) templatableConfig {
 // Parse parses a given configuration file and updates all the values within
 // as defined in the API response from the Panel.
 func (f *ConfigurationFile) Parse(file ufs.File) error {
-	// log.WithField("path", path).WithField("parser", f.Parser.String()).Debug("parsing server configuration file")
-
 	// Refuse to parse files larger than the cap. Every parser below buffers the
 	// whole file in memory, and the contents are untrusted server-owned input, so
 	// this guards the daemon against being OOM'd by an oversized config. The
@@ -283,23 +323,23 @@ func (f *ConfigurationFile) Parse(file ufs.File) error {
 		f.configuration = mb
 	}
 
-	var err error
-
 	switch f.Parser {
 	case Properties:
-		err = f.parsePropertiesFile(file)
+		return f.parsePropertiesFile(file)
 	case File:
-		err = f.parseTextFile(file)
+		return f.parseTextFile(file)
 	case Yaml, "yml":
-		err = f.parseYamlFile(file)
+		return f.parseYamlFile(file)
 	case Json:
-		err = f.parseJsonFile(file)
+		return f.parseJsonFile(file)
 	case Ini:
-		err = f.parseIniFile(file)
+		return f.parseIniFile(file)
 	case Xml:
-		err = f.parseXmlFile(file)
+		return f.parseXmlFile(file)
+	case Toml:
+		return f.parseTomlFile(file)
 	}
-	return err
+	return nil
 }
 
 // Parses an xml file.
@@ -314,8 +354,6 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		return errors.Errorf("parser: refusing to parse configuration file %q: element nesting depth %d exceeds limit of %d", file.Name(), depth, maxXMLDepth)
 	}
 
-	// If there is no root we should create a basic start to the file. This isn't required though,
-	// and if it doesn't work correctly I'll just remove the code.
 	if doc.Root() == nil {
 		doc.CreateProcInst("xml", `version="1.0" encoding="utf-8"`)
 	}
@@ -326,8 +364,6 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 			return err
 		}
 
-		// If this is the first item and there is no root element, create that root now and apply
-		// it for future use.
 		if i == 0 && doc.Root() == nil {
 			parts := strings.SplitN(replacement.Match, ".", 2)
 			doc.SetRoot(doc.CreateElement(parts[0]))
@@ -339,18 +375,9 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 			return errors.Wrap(err, "parser: invalid xml match path")
 		}
 
-		// If we're not doing a wildcard replacement go ahead and create the
-		// missing element if we cannot find it yet.
 		if !strings.Contains(path, "*") {
 			parts := strings.Split(replacement.Match, ".")
-
-			// Set the initial element to be the root element, and then work from there.
 			element := doc.Root()
-
-			// Iterate over the path to create the required structure for the given element's path.
-			// This does not set a value, only ensures that the base structure exists. We start at index
-			// 1 because an XML document can only contain a single root element, and from there we'll
-			// work our way down the chain.
 			for _, tag := range parts[1:] {
 				tagPath, err := etree.CompilePath(tag)
 				if err != nil {
@@ -364,7 +391,6 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 			}
 		}
 
-		// Iterate over the elements we found and update their values.
 		for _, element := range doc.FindElementsPath(compiledPath) {
 			if xmlValueMatchRegex.MatchString(value) {
 				k := xmlValueMatchRegex.ReplaceAllString(value, "$1")
@@ -377,7 +403,6 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		}
 	}
 
-	// Ensure the XML is indented properly.
 	doc.Indent(2)
 
 	buf := &limitedBuffer{limit: maxConfigFileSize}
@@ -403,7 +428,6 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 // Parses an ini file.
 func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
-	// Wrap the file in a NopCloser so the ini package doesn't close the file.
 	cfg, err := ini.Load(io.NopCloser(io.LimitReader(file, maxConfigFileSize)))
 	if err != nil {
 		return err
@@ -441,14 +465,11 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 
 		k := path[0]
 		s := cfg.Section("")
-		// Passing a key of foo.bar will look for "bar" in the "[foo]" section of the file.
 		if len(path) == 2 {
 			k = path[1]
 			s = cfg.Section(path[0])
 		}
 
-		// If no section was found, create that new section now and then set the
-		// section value we're using to be the new one.
 		if s == nil {
 			s, err = cfg.NewSection(path[0])
 			if err != nil {
@@ -456,8 +477,6 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 			}
 		}
 
-		// If the key exists in the file go ahead and set the value, otherwise try to
-		// create it in the section.
 		if s.HasKey(k) {
 			s.Key(k).SetValue(value)
 		} else {
@@ -474,13 +493,16 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 	return rewrite(file, buf.Bytes())
 }
 
-// Parses a json file updating any matching key/value pairs. If a match is not found, the
-// value is set regardless in the file. See the commentary in parseYamlFile for more details
-// about what is happening during this process.
+// Parses a json file updating any matching key/value pairs while preserving
+// existing key order.
 func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
+	}
+
+	if len(bytes.TrimSpace(b)) == 0 {
+		b = []byte("{}")
 	}
 
 	data, err := f.IterateOverJson(b)
@@ -488,48 +510,109 @@ func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
 		return err
 	}
 
-	return rewrite(file, data.BytesIndent("", "    "))
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, data, "", "    "); err != nil {
+		return err
+	}
+	return rewrite(file, indented.Bytes())
 }
 
-// Parses a yaml file and updates any matching key/value pairs before persisting
-// it back to the disk.
+// Parses a yaml file and updates any matching key/value pairs while preserving
+// comments, formatting, and key order wherever possible.
 func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
 	}
 
-	i := make(map[string]interface{})
-	if err := yaml.Unmarshal(b, &i); err != nil {
-		return err
-	}
-
-	// Unmarshal the yaml data into a JSON interface such that we can work with
-	// any arbitrary data structure. yaml.v3 decodes nested maps with string keys.
-	jsonBytes, err := json.Marshal(i)
+	out, changed, err := f.updateYaml(b)
 	if err != nil {
 		return err
 	}
-
-	// Now that the data is converted, treat it just like JSON and pass it to the
-	// iterator function to update values as necessary.
-	data, err := f.IterateOverJson(jsonBytes)
-	if err != nil {
-		return err
+	if !changed {
+		return nil
 	}
-
-	// Remarshal the JSON into YAML format before saving it back to the disk.
-	marshaled, err := yaml.Marshal(data.Data())
-	if err != nil {
-		return err
-	}
-
-	return rewrite(file, marshaled)
+	return rewrite(file, out)
 }
 
-// Parses a text file using basic find and replace. This is a highly inefficient method of
-// scanning a file and performing a replacement. You should attempt to use anything other
-// than this function where possible.
+// Parses a TOML file and updates matching key/value pairs.
+func (f *ConfigurationFile) parseTomlFile(file ufs.File) error {
+	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
+	if err != nil {
+		return err
+	}
+
+	orig := make(map[string]any)
+	if len(bytes.TrimSpace(b)) > 0 {
+		if err := toml.Unmarshal(b, &orig); err != nil {
+			return err
+		}
+	}
+
+	origJSON, err := json.Marshal(orig)
+	if err != nil {
+		return err
+	}
+
+	updatedJSON, err := f.IterateOverJson(origJSON)
+	if err != nil {
+		return err
+	}
+
+	origVal, err := decodeJsonValue(origJSON)
+	if err != nil {
+		return err
+	}
+	nextVal, err := decodeJsonValue(updatedJSON)
+	if err != nil {
+		return err
+	}
+	if reflect.DeepEqual(origVal, nextVal) {
+		return nil
+	}
+
+	out, err := toml.Marshal(normalizeNumbers(nextVal))
+	if err != nil {
+		return err
+	}
+	return rewrite(file, out)
+}
+
+// normalizeNumbers converts json.Number values in decoded JSON trees back to
+// int64/float64 so YAML and TOML marshalers emit native numeric types instead
+// of quoted strings.
+func normalizeNumbers(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, item := range typed {
+			typed[k] = normalizeNumbers(item)
+		}
+		return typed
+	case []any:
+		for i, item := range typed {
+			typed[i] = normalizeNumbers(item)
+		}
+		return typed
+	case json.Number:
+		s := typed.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return i
+			}
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return u
+			}
+		}
+		if fl, err := strconv.ParseFloat(s, 64); err == nil {
+			return fl
+		}
+		return s
+	default:
+		return v
+	}
+}
+
+// Parses a text file using basic prefix find-and-replace.
 func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 	b := bytes.NewBuffer(nil)
 	s := bufio.NewScanner(io.LimitReader(file, maxConfigFileSize))
@@ -539,8 +622,6 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 		line := s.Bytes()
 		replaced = false
 		for _, replace := range f.Replace {
-			// If this line doesn't match what we expect for the replacement, move on to the next
-			// line. Otherwise, update the line to have the replacement value.
 			if !bytes.HasPrefix(line, []byte(replace.Match)) {
 				continue
 			}
@@ -551,7 +632,6 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 			b.Write(line)
 		}
 		b.WriteByte('\n')
-		// Apply the same limit to the result.
 		if b.Len() > maxConfigFileSize {
 			return errors.Errorf("parser: refusing to write configuration file %q: result exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
 		}
@@ -563,32 +643,7 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 	return rewrite(file, b.Bytes())
 }
 
-// parsePropertiesFile parses a properties file and updates the values within it
-// to match those that are passed. Once completed the new file is written to the
-// disk. This will cause comments not present at the head of the file to be
-// removed unfortunately.
-//
-// Any UTF-8 value will be written back to the disk as their escaped value rather
-// than the raw value There is no winning with this logic. This fixes a bug where
-// users with hand rolled UTF-8 escape sequences would have all sorts of pain in
-// their configurations because we were writing the UTF-8 literal characters which
-// their games could not actually handle.
-//
-// However, by adding this fix to only store the escaped UTF-8 sequence we
-// unwittingly introduced a "regression" that causes _other_ games to have issues
-// because they can only handle the unescaped representations. I cannot think of
-// a simple approach to this problem that doesn't just lead to more complicated
-// cases and problems.
-//
-// So, if your game cannot handle parsing UTF-8 sequences that are escaped into
-// the string, well, sucks. There are fewer of those games than there are games
-// that have issues parsing the raw UTF-8 sequence into a string? Also how does
-// one really know what the user intended at this point? We'd need to know if
-// the value was escaped or not to begin with before setting it, which I suppose
-// can work but jesus that is going to be some annoyingly complicated logic?
-//
-// @see https://github.com/pterodactyl/panel/issues/2308 (original)
-// @see https://github.com/pterodactyl/panel/issues/3009 ("bug" introduced as result)
+// parsePropertiesFile parses a properties file and updates the values within it.
 func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
@@ -597,8 +652,6 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 
 	s := bytes.NewBuffer(nil)
 	scanner := bufio.NewScanner(bytes.NewReader(b))
-	// Scan until we hit a line that is not a comment that actually has content
-	// on it. Keep appending the comments until that time.
 	for scanner.Scan() {
 		text := scanner.Bytes()
 		if len(text) > 0 && text[0] != '#' {
@@ -617,7 +670,6 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		return errors.Wrap(err, "parser: could not load properties file for configuration update")
 	}
 
-	// Replace any values that need to be replaced.
 	for _, replace := range f.Replace {
 		data, err := f.LookupConfigurationValue(replace)
 		if err != nil {
@@ -625,10 +677,7 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		}
 
 		v, ok := p.Get(replace.Match)
-		// Don't attempt to replace the value if we're looking for a specific value and
-		// it does not match. If there was no match at all in the file for this key but
-		// we're doing an IfValue match, do nothing.
-		if replace.IfValue != "" && (!ok || (ok && v != replace.IfValue)) {
+		if replace.IfValue != "" && (!ok || v != replace.IfValue) {
 			continue
 		}
 
@@ -637,16 +686,11 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		}
 	}
 
-	// Add the new file content to the string builder.
 	for _, key := range p.Keys() {
 		value, ok := p.Get(key)
 		if !ok {
 			continue
 		}
-		// This escape is intentional!
-		//
-		// See the docblock for this function for more details, do not change this
-		// or you'll cause a flood of new issue reports no one wants to deal with.
 		s.WriteString(key + "=" + strings.Trim(strconv.QuoteToASCII(value), "\"") + "\n")
 	}
 

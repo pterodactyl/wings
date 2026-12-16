@@ -155,6 +155,47 @@ func TestParseAllFormats(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "sv_hostname \"New\"\nsv_maxclients 16\nexec extra.cfg\n", string(got))
 	})
+
+	t.Run("yaml preserves comments, blank lines, key order, and quoting", func(t *testing.T) {
+		src := "# Top comment\nzeta: 'keep-me' # inline comment\n\n# Listener config\nalpha:\n  host: \"0.0.0.0:25565\" # bind address\n  port: 25565\n"
+		f, p := openTempConfigFile(t, "preserved.yml", src)
+		cf := ConfigurationFile{
+			FileName: "preserved.yml",
+			Parser:   Yaml,
+			Replace: []ConfigurationFileReplacement{
+				replacement(t, `{"match":"alpha.host","replace_with":"{{config.docker.interface}}:25577"}`),
+				replacement(t, `{"match":"alpha.port","replace_with":25577}`),
+			},
+		}
+		require.NoError(t, cf.Parse(f))
+
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		want := "# Top comment\nzeta: 'keep-me' # inline comment\n\n# Listener config\nalpha:\n  host: \"172.18.0.1:25577\" # bind address\n  port: 25577\n"
+		assert.Equal(t, want, string(got))
+	})
+
+	t.Run("toml updates nested tables and templated interface", func(t *testing.T) {
+		src := "bind = \"0.0.0.0:25577\"\nshow-max-players = 100\n\n[advanced]\ncompression-threshold = 256\n"
+		f, p := openTempConfigFile(t, "velocity.toml", src)
+		cf := ConfigurationFile{
+			FileName: "velocity.toml",
+			Parser:   Toml,
+			Replace: []ConfigurationFileReplacement{
+				replacement(t, `{"match":"bind","replace_with":"{{config.docker.interface}}:25565"}`),
+				replacement(t, `{"match":"show-max-players","replace_with":500}`),
+				replacement(t, `{"match":"advanced.compression-threshold","replace_with":512}`),
+			},
+		}
+		require.NoError(t, cf.Parse(f))
+
+		got, err := os.ReadFile(p)
+		require.NoError(t, err)
+		text := string(got)
+		assert.Contains(t, text, "172.18.0.1:25565")
+		assert.Contains(t, text, "show-max-players = 500")
+		assert.Contains(t, text, "compression-threshold = 512")
+	})
 }
 
 type fakeFileInfo struct {

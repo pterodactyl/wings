@@ -1,16 +1,31 @@
 package parser
 
 import (
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"emperror.dev/errors"
-	"github.com/Jeffail/gabs/v2"
 	"github.com/apex/log"
-	"github.com/buger/jsonparser"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+// ErrNotFound is returned when a conditional regex replacement targets a path
+// that does not exist in the document.
+var ErrNotFound = errors.Sentinel("parser: path not found")
+
+// Regex to match {{ config.$1 }} placeholders resolved against the templatable
+// subset of Wings' configuration.
+var configMatchRegex = regexp.MustCompile(`{{\s?config\.([\w.-]+)\s?}}`)
+
+// Regex to support modifying XML inline attribute data, e.g. [value='testing'].
+var xmlValueMatchRegex = regexp.MustCompile(`^\[([\w]+)='(.*)'\]$`)
+
+// Regex matching array element syntax such as "servers[0]" or "servers[0].host".
+var checkForArrayElement = regexp.MustCompile(`^([^\[\]]+)\[([\d]+)](\..+)?$`)
 
 // toSnakeCase converts camelCase, PascalCase, or kebab-case identifiers to
 // snake_case for looking up JSON config keys.
@@ -38,256 +53,212 @@ func toSnakeCase(s string) string {
 	return b.String()
 }
 
-// Regex to match anything that has a value matching the format of {{ config.$1 }} which
-// will cause the program to lookup that configuration value from itself and set that
-// value to the configuration one.
-//
-// This allows configurations to reference values that are node dependent, such as the
-// internal IP address used by the daemon, useful in Bungeecord setups for example, where
-// it is common to see variables such as "{{config.docker.interface}}"
-var configMatchRegex = regexp.MustCompile(`{{\s?config\.([\w.-]+)\s?}}`)
-
-// Regex to support modifying XML inline variable data using the config tools. This means
-// you can pass a replacement of Root.Property='[value="testing"]' to get an XML node
-// matching:
-//
-// <Root>
-//
-//	<Property value="testing"/>
-//
-// </Root>
-//
-// noinspection RegExpRedundantEscape
-var xmlValueMatchRegex = regexp.MustCompile(`^\[([\w]+)='(.*)'\]$`)
-
-// Gets the value of a key based on the value type defined.
-func (cfr *ConfigurationFileReplacement) getKeyValue(value string) interface{} {
-	if cfr.ReplaceWith.Type() == jsonparser.Boolean {
+// getKeyValue converts value to a bool, int, or string matching the replacement's type.
+func (cfr *ConfigurationFileReplacement) getKeyValue(value string) any {
+	if cfr.ReplaceWith.Type() == ValueBoolean {
 		v, _ := strconv.ParseBool(value)
 		return v
 	}
-
-	// Try to parse into an int, if this fails just ignore the error and continue
-	// through, returning the string.
 	if v, err := strconv.Atoi(value); err == nil {
 		return v
 	}
-
 	return value
 }
 
-// Iterate over an unstructured JSON/YAML/etc. interface and set all of the required
-// key/value pairs for the configuration file.
-//
-// We need to support wildcard characters in key searches, this allows you to make
-// modifications to multiple keys at once, especially useful for games with multiple
-// configurations per-world (such as Spigot and Bungeecord) where we'll need to make
-// adjustments to the bind address for the user.
-//
-// This does not currently support nested wildcard matches. For example, foo.*.bar
-// will work, however foo.*.bar.*.baz will not, since we'll only be splitting at the
-// first wildcard, and not subsequent ones.
-func (f *ConfigurationFile) IterateOverJson(data []byte) (*gabs.Container, error) {
-	parsed, err := gabs.ParseJSON(data)
-	if err != nil {
-		return nil, err
+// normalizeJSONPath converts bracket array notation like "servers[0].host" into
+// gjson/sjson dot-index notation ("servers.0.host").
+func normalizeJSONPath(path string) string {
+	matches := checkForArrayElement.FindStringSubmatch(path)
+	if len(matches) < 3 {
+		return path
+	}
+	out := matches[1] + "." + matches[2]
+	if len(matches) == 4 && matches[3] != "" {
+		out += matches[3]
+	}
+	return out
+}
+
+// escapeGJSONKey escapes special gjson/sjson path characters in a single object key.
+func escapeGJSONKey(k string) string {
+	var b strings.Builder
+	b.Grow(len(k))
+	for i := 0; i < len(k); i++ {
+		switch k[i] {
+		case '.', '*', '?', ':', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(k[i])
+	}
+	return b.String()
+}
+
+// IterateOverJson applies all configured replacements to a JSON document while
+// preserving key order and supporting wildcards (foo.*.bar), array indices
+// (foo[0].bar), and exact or regex if_value guards.
+func (f *ConfigurationFile) IterateOverJson(data []byte) ([]byte, error) {
+	if !json.Valid(data) {
+		return nil, errors.New("parser: invalid JSON configuration document")
 	}
 
+	out := append([]byte(nil), data...)
 	for _, v := range f.Replace {
 		value, err := f.LookupConfigurationValue(v)
 		if err != nil {
 			return nil, err
 		}
 
-		// Check for a wildcard character, and if found split the key on that value to
-		// begin doing a search and replace in the data.
 		if strings.Contains(v.Match, ".*") {
 			parts := strings.SplitN(v.Match, ".*", 2)
+			parentPath := normalizeJSONPath(strings.Trim(parts[0], "."))
+			childPath := strings.Trim(parts[1], ".")
 
-			// Iterate over each matched child and set the remaining path to the value
-			// that is passed through in the loop.
-			//
-			// If the child is a null value, nothing will happen. Seems reasonable as of the
-			// time this code is being written.
-			for _, child := range parsed.Path(strings.Trim(parts[0], ".")).Children() {
-				if err := v.SetAtPathway(child, strings.Trim(parts[1], "."), value); err != nil {
-					if errors.Is(err, gabs.ErrNotFound) {
+			parent := gjson.GetBytes(out, parentPath)
+			if !parent.Exists() {
+				continue
+			}
+
+			var keys []string
+			if parent.IsArray() {
+				idx := 0
+				parent.ForEach(func(_, _ gjson.Result) bool {
+					keys = append(keys, strconv.Itoa(idx))
+					idx++
+					return true
+				})
+			} else if parent.IsObject() {
+				parent.ForEach(func(k, _ gjson.Result) bool {
+					keys = append(keys, escapeGJSONKey(k.String()))
+					return true
+				})
+			}
+
+			for _, key := range keys {
+				fullPath := parentPath + "." + key
+				if childPath != "" {
+					fullPath += "." + childPath
+				}
+				next, err := v.SetAtPathway(out, fullPath, value)
+				if err != nil {
+					if errors.Is(err, ErrNotFound) {
 						continue
 					}
-					return nil, errors.WithMessage(err, "failed to set config value of array child")
+					return nil, errors.WithMessage(err, "failed to set config value of wildcard child")
 				}
+				out = next
 			}
 			continue
 		}
 
-		if err := v.SetAtPathway(parsed, v.Match, value); err != nil {
-			if errors.Is(err, gabs.ErrNotFound) {
+		next, err := v.SetAtPathway(out, v.Match, value)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			return nil, errors.WithMessage(err, "unable to set config value at pathway: "+v.Match)
 		}
+		out = next
 	}
 
-	return parsed, nil
+	return out, nil
 }
 
-// Regex used to check if there is an array element present in the given pathway by looking for something
-// along the lines of "something[1]" or "something[1].nestedvalue" as the path.
-var checkForArrayElement = regexp.MustCompile(`^([^\[\]]+)\[([\d]+)](\..+)?$`)
-
-// Attempt to set the value of the path depending on if it is an array or not. Gabs cannot handle array
-// values as "something[1]" but can parse them just fine. This is basically just overly complex code
-// to handle that edge case and ensure the value gets set correctly.
-//
-// Bless thee who has to touch these most unholy waters.
-func setValueAtPath(c *gabs.Container, path string, value interface{}) error {
-	var err error
-
+// setValueAtPath sets value at path in JSON bytes, handling array index notation
+// such as "servers[0].host" (creating the array when index 0 is missing).
+func setValueAtPath(doc []byte, path string, value any) ([]byte, error) {
 	matches := checkForArrayElement.FindStringSubmatch(path)
-
-	// Check if we are **NOT** updating an array element.
 	if len(matches) < 3 {
-		_, err = c.SetP(value, path)
-		return err
+		return sjson.SetBytes(doc, path, value)
 	}
 
-	i, _ := strconv.Atoi(matches[2])
-	// Find the array element "i" or try to create it if "i" is equal to 0 and is not found
-	// at the given path.
-	ct, err := c.ArrayElementP(i, matches[1])
-	if err != nil {
-		if i != 0 || (!errors.Is(err, gabs.ErrNotArray) && !errors.Is(err, gabs.ErrNotFound)) {
-			return errors.WithMessage(err, "error while parsing array element at path")
+	idx, _ := strconv.Atoi(matches[2])
+	arrPath := matches[1]
+	existing := gjson.GetBytes(doc, arrPath)
+	if !existing.Exists() || !existing.IsArray() {
+		if idx != 0 {
+			return nil, errors.New("parser: array element out of bounds or missing at path: " + path)
 		}
-
-		t := make([]interface{}, 1)
-		// If the length of matches is 4 it means we're trying to access an object down in this array
-		// key, so make sure we generate the array as an array of objects, and not just a generic nil
-		// array.
-		if len(matches) == 4 {
-			t = []interface{}{map[string]interface{}{}}
+		var initVal any = []any{nil}
+		if len(matches) == 4 && matches[3] != "" {
+			initVal = []any{map[string]any{}}
 		}
-
-		// If the error is because this isn't an array or isn't found go ahead and create the array with
-		// an empty object if we have additional things to set on the array, or just an empty array type
-		// if there is not an object structure detected (no matches[3] available).
-		if _, err = c.SetP(t, matches[1]); err != nil {
-			return errors.WithMessage(err, "failed to create empty array for missing element")
-		}
-
-		// Set our cursor to be the array element we expect, which in this case is just the first element
-		// since we won't run this code unless the array element is 0. There is too much complexity in trying
-		// to match additional elements. In those cases the server will just have to be rebooted or something.
-		ct, err = c.ArrayElementP(0, matches[1])
+		var err error
+		doc, err = sjson.SetBytes(doc, arrPath, initVal)
 		if err != nil {
-			return errors.WithMessage(err, "failed to find array element at path")
+			return nil, errors.WithMessage(err, "failed to create empty array for missing element")
 		}
 	}
 
-	// Try to set the value. If the path does not exist an error will be raised to the caller which will
-	// then check if the error is because the path is missing. In those cases we just ignore the error since
-	// we don't want to do anything specifically when that happens.
-	//
-	// If there are four matches in the regex it means that we managed to also match a trailing pathway
-	// for the key, which should be found in the given array key item and modified further.
-	if len(matches) == 4 {
-		_, err = ct.SetP(value, strings.TrimPrefix(matches[3], "."))
-	} else {
-		_, err = ct.Set(value)
-	}
-
-	if err != nil {
-		return errors.WithMessage(err, "failed to set value at config path: "+path)
-	}
-
-	return nil
+	return sjson.SetBytes(doc, normalizeJSONPath(path), value)
 }
 
-// Sets the value at a specific pathway, but checks if we were looking for a specific
-// value or not before doing it.
-func (cfr *ConfigurationFileReplacement) SetAtPathway(c *gabs.Container, path string, value string) error {
+// SetAtPathway sets value at path in JSON doc, honoring IfValue exact and regex
+// conditions.
+func (cfr *ConfigurationFileReplacement) SetAtPathway(doc []byte, path string, value string) ([]byte, error) {
 	if cfr.IfValue == "" {
-		return setValueAtPath(c, path, cfr.getKeyValue(value))
+		return setValueAtPath(doc, path, cfr.getKeyValue(value))
 	}
 
-	// Check if we are replacing instead of overwriting.
-	if strings.HasPrefix(cfr.IfValue, "regex:") {
-		// Doing a regex replacement requires an existing value.
-		if !c.ExistsP(path) {
-			return gabs.ErrNotFound
-		}
+	lookupPath := normalizeJSONPath(path)
+	cur := gjson.GetBytes(doc, lookupPath)
 
+	if strings.HasPrefix(cfr.IfValue, "regex:") {
+		if !cur.Exists() {
+			return doc, ErrNotFound
+		}
 		r, err := regexp.Compile(strings.TrimPrefix(cfr.IfValue, "regex:"))
 		if err != nil {
 			log.WithFields(log.Fields{"if_value": strings.TrimPrefix(cfr.IfValue, "regex:"), "error": err}).
 				Warn("configuration if_value using invalid regexp, cannot perform replacement")
-			return nil
+			return doc, nil
 		}
-
-		v := valueAtPath(c, path)
+		v := resultPlainText(cur)
 		if r.MatchString(v) {
-			return setValueAtPath(c, path, r.ReplaceAllString(v, value))
+			return setValueAtPath(doc, path, r.ReplaceAllString(v, value))
 		}
-		return nil
+		return doc, nil
 	}
 
-	if c.ExistsP(path) && valueAtPath(c, path) != cfr.IfValue {
-		return nil
+	if cur.Exists() && resultPlainText(cur) != cfr.IfValue {
+		return doc, nil
 	}
 
-	return setValueAtPath(c, path, cfr.getKeyValue(value))
+	return setValueAtPath(doc, path, cfr.getKeyValue(value))
 }
 
-// Returns the value at the path as plain text: strings without their JSON quotes, and
-// numbers and booleans as written, so they compare against an if_value directly.
-func valueAtPath(c *gabs.Container, path string) string {
-	if s, ok := c.Path(path).Data().(string); ok {
-		return s
+func resultPlainText(r gjson.Result) string {
+	if r.Type == gjson.String {
+		return r.Str
 	}
-
-	return c.Path(path).String()
+	return r.Raw
 }
 
-// Looks up a configuration value on the Daemon given a dot-notated syntax.
+// LookupConfigurationValue resolves {{config.<path>}} placeholders against the
+// templatable subset of Wings' configuration.
 func (f *ConfigurationFile) LookupConfigurationValue(cfr ConfigurationFileReplacement) (string, error) {
-	// If this is not something that we can do a regex lookup on then just continue
-	// on our merry way. If the value isn't a string, we're not going to be doing anything
-	// with it anyways.
-	if cfr.ReplaceWith.Type() != jsonparser.String || !configMatchRegex.Match(cfr.ReplaceWith.Value()) {
+	if cfr.ReplaceWith.Type() != ValueString || !configMatchRegex.Match(cfr.ReplaceWith.Value()) {
 		return cfr.ReplaceWith.String(), nil
 	}
 
-	// If there is a match, lookup the value in the configuration for the Daemon. If no key
-	// is found, just return the string representation, otherwise use the value from the
-	// daemon configuration here.
 	huntPath := configMatchRegex.ReplaceAllString(
 		configMatchRegex.FindString(cfr.ReplaceWith.String()), "$1",
 	)
 
-	var path []string
-	for _, value := range strings.Split(huntPath, ".") {
-		path = append(path, toSnakeCase(value))
+	segments := strings.Split(huntPath, ".")
+	for i, seg := range segments {
+		segments[i] = toSnakeCase(seg)
 	}
 
-	// Look for the key in the configuration file, and if found return that value to the
-	// calling function.
-	match, dataType, _, err := jsonparser.Get(f.configuration, path...)
-	if err != nil {
-		if !errors.Is(err, jsonparser.KeyPathNotFoundError) {
-			return string(match), err
-		}
-
-		log.WithFields(log.Fields{"path": path, "filename": f.FileName}).Debug("attempted to load a configuration value that does not exist")
-
-		// If there is no key, keep the original value intact, that way it is obvious there
-		// is a replace issue at play.
+	res := gjson.GetBytes(f.configuration, strings.Join(segments, "."))
+	if !res.Exists() {
+		log.WithFields(log.Fields{"path": segments, "filename": f.FileName}).Debug("attempted to load a configuration value that does not exist")
 		return cfr.ReplaceWith.String(), nil
 	}
 
 	// Only substitute scalar values, not whole objects or arrays.
-	if dataType == jsonparser.Object || dataType == jsonparser.Array {
+	if res.IsObject() || res.IsArray() {
 		return cfr.ReplaceWith.String(), nil
 	}
 
-	return configMatchRegex.ReplaceAllString(cfr.ReplaceWith.String(), string(match)), nil
+	return configMatchRegex.ReplaceAllString(cfr.ReplaceWith.String(), resultPlainText(res)), nil
 }
