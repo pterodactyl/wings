@@ -356,10 +356,21 @@ func (e *Environment) Destroy() error {
 	return err
 }
 
+func (e *Environment) commandWriteSem() chan struct{} {
+	e.cmdWriteOnce.Do(func() {
+		e.cmdWriteSem = make(chan struct{}, 1)
+	})
+	return e.cmdWriteSem
+}
+
 // SendCommand sends the specified command to the stdin of the running container
 // instance. There is no confirmation that this data is sent successfully, only
 // that it gets pushed into the stdin.
 func (e *Environment) SendCommand(c string) error {
+	return e.sendCommandContext(context.Background(), c)
+}
+
+func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 	// Commands may not contain control characters, other than tabs.
 	if strings.ContainsFunc(c, func(r rune) bool {
 		return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f
@@ -382,10 +393,64 @@ func (e *Environment) SendCommand(c string) error {
 		e.SetState(environment.ProcessStoppingState)
 	}
 
+	deadline := time.Now().Add(commandWriteTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return errors.Wrap(context.DeadlineExceeded, "environment/docker: could not write to container stream")
+	}
+
+	// Serialize stream writes so concurrent callers cannot extend the write
+	// deadline of a blocked write.
+	sem := e.commandWriteSem()
+	timer := time.NewTimer(wait)
+	select {
+	case sem <- struct{}{}:
+		timer.Stop()
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		timer.Stop()
+		return errors.Wrap(ctx.Err(), "environment/docker: could not write to container stream")
+	case <-timer.C:
+		return errors.Wrap(context.DeadlineExceeded, "environment/docker: could not write to container stream")
+	}
+
+	// Re-read the stream after acquiring the write lock in case it changed.
+	e.mu.RLock()
+	stream = e.stream
+	e.mu.RUnlock()
+	if stream == nil {
+		return errors.Wrap(ErrNotAttached, "environment/docker: cannot send command to container")
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Wrap(err, "environment/docker: could not write to container stream")
+	}
+
 	// The process may never read its input, so don't wait forever for there to be
 	// room for the command.
-	_ = stream.Conn.SetWriteDeadline(time.Now().Add(commandWriteTimeout))
+	_ = stream.Conn.SetWriteDeadline(deadline)
+
+	var watchDone chan struct{}
+	if ctx.Done() != nil {
+		watchDone = make(chan struct{})
+		doneCh := watchDone
+		conn := stream.Conn
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.SetWriteDeadline(time.Now())
+			case <-doneCh:
+			}
+		}()
+	}
+
 	_, err := stream.Conn.Write([]byte(c + "\n"))
+	if watchDone != nil {
+		close(watchDone)
+	}
 
 	return errors.Wrap(err, "environment/docker: could not write to container stream")
 }

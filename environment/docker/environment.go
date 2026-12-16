@@ -46,6 +46,11 @@ type Environment struct {
 	// the running container instance.
 	stream *types.HijackedResponse
 
+	// Serializes writes to the attached container stream so concurrent writers
+	// cannot extend each other's write deadlines.
+	cmdWriteOnce sync.Once
+	cmdWriteSem  chan struct{}
+
 	emitter *events.Bus
 
 	logCallbackMx sync.Mutex

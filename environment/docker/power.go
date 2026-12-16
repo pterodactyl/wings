@@ -177,7 +177,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 	// Only attempt to send the stop command to the instance if we are actually attached to
 	// the instance. If we are not for some reason, just send the container stop event.
 	if e.IsAttached() && s.Type == remote.ProcessStopCommand {
-		return e.SendCommand(s.Value)
+		return e.sendCommandContext(ctx, s.Value)
 	}
 
 	if s.Type == "" {
@@ -239,12 +239,24 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 	// internal docker calls fails to ever finish before we've exhausted the time limit
 	// the resources get cleaned up, and the exection is stopped. If the process could
 	// not be asked to stop for any reason, fall back to terminating it when allowed.
-	if err := e.Stop(tctx); err != nil {
-		if terminate {
-			e.log().WithField("error", err).Warn("failed to stop container")
-			return doTermination("stop")
+	stopErr := make(chan error, 1)
+	go func() {
+		stopErr <- e.Stop(tctx)
+	}()
+	select {
+	case err := <-stopErr:
+		if err != nil {
+			if terminate {
+				e.log().WithField("error", err).Warn("failed to stop container")
+				return doTermination("stop")
+			}
+			return err
 		}
-		return err
+	case <-tctx.Done():
+		if terminate {
+			return doTermination("stop-timeout")
+		}
+		return tctx.Err()
 	}
 
 	// Block the return of this function until the container as been marked as no

@@ -1,7 +1,9 @@
 package docker
 
 import (
+	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,5 +71,73 @@ func TestSendCommandDoesNotBlockForever(t *testing.T) {
 		}
 	case <-time.After(time.Second * 3):
 		t.Fatal("expected sending the command to time out")
+	}
+}
+
+// Concurrent SendCommand calls must not extend the write deadline of an already
+// blocked write.
+func TestConcurrentSendCommandDoesNotExtendWriteDeadline(t *testing.T) {
+	previous := commandWriteTimeout
+	commandWriteTimeout = time.Millisecond * 200
+	t.Cleanup(func() { commandWriteTimeout = previous })
+
+	e, _ := attachedEnvironment(t)
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- e.SendCommand("first") }()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_ = e.SendCommand("follow-up")
+				}()
+			}
+		}
+	}()
+
+	select {
+	case err := <-firstDone:
+		if err == nil {
+			t.Fatal("expected blocked write to fail with timeout")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected first SendCommand to time out without being extended")
+	}
+
+	close(stop)
+	e.SetStream(nil)
+	wg.Wait()
+}
+
+func TestSendCommandContextRespectsCancellation(t *testing.T) {
+	previous := commandWriteTimeout
+	commandWriteTimeout = time.Second * 5
+	t.Cleanup(func() { commandWriteTimeout = previous })
+
+	e, _ := attachedEnvironment(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- e.sendCommandContext(ctx, "stop") }()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected canceled command write to return an error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected sendCommandContext to abort promptly when context is canceled")
 	}
 }
