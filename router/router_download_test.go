@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,11 +75,11 @@ func newDownloadHarness(t *testing.T) *downloadHarness {
 	}
 }
 
-func signDownloadJWT(t *testing.T, payload any) string {
+func signDownloadJWT(t *testing.T, claims jwt.Claims) string {
 	t.Helper()
-	b, err := jwt.Sign(payload, config.GetJwtAlgorithm())
+	b, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
-	return string(b)
+	return b
 }
 
 func (h *downloadHarness) get(path string, token string) *httptest.ResponseRecorder {
@@ -99,9 +99,9 @@ func TestGetDownloadBackup(t *testing.T) {
 	now := time.Now().Add(2 * time.Second)
 	makeToken := func(serverID, userID, backupID string, scope tokens.JwtScope) string {
 		return signDownloadJWT(t, &tokens.BackupPayload{
-			Payload: jwt.Payload{
-				IssuedAt:       jwt.NumericDate(now),
-				ExpirationTime: jwt.NumericDate(now.Add(5 * time.Minute)),
+			RegisteredClaims: jwt.RegisteredClaims{
+				IssuedAt:  jwt.NewNumericDate(now),
+				ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute)),
 			},
 			Scoped:     tokens.Scoped{Scope: string(scope)},
 			ServerUuid: serverID,
@@ -151,9 +151,9 @@ func TestGetDownloadBackup(t *testing.T) {
 
 		// Before revocation, a token with this IssuedAt succeeds (proving it is post-boot).
 		beforeTok := signDownloadJWT(t, &tokens.BackupPayload{
-			Payload: jwt.Payload{
-				IssuedAt:       jwt.NumericDate(issuedAt),
-				ExpirationTime: jwt.NumericDate(issuedAt.Add(5 * time.Minute)),
+			RegisteredClaims: jwt.RegisteredClaims{
+				IssuedAt:  jwt.NewNumericDate(issuedAt),
+				ExpiresAt: jwt.NewNumericDate(issuedAt.Add(5 * time.Minute)),
 			},
 			Scoped:     tokens.Scoped{Scope: string(tokens.BackupDownload)},
 			ServerUuid: h.serverUUID,
@@ -165,9 +165,9 @@ func TestGetDownloadBackup(t *testing.T) {
 
 		tokens.DenyForServer(h.serverUUID, revokedUser)
 		afterTok := signDownloadJWT(t, &tokens.BackupPayload{
-			Payload: jwt.Payload{
-				IssuedAt:       jwt.NumericDate(issuedAt),
-				ExpirationTime: jwt.NumericDate(issuedAt.Add(5 * time.Minute)),
+			RegisteredClaims: jwt.RegisteredClaims{
+				IssuedAt:  jwt.NewNumericDate(issuedAt),
+				ExpiresAt: jwt.NewNumericDate(issuedAt.Add(5 * time.Minute)),
 			},
 			Scoped:     tokens.Scoped{Scope: string(tokens.BackupDownload)},
 			ServerUuid: h.serverUUID,
@@ -189,9 +189,9 @@ func TestGetDownloadFile(t *testing.T) {
 	now := time.Now().Add(2 * time.Second)
 	makeToken := func(serverID, userID, filePath string, scope tokens.JwtScope, issuedAt time.Time) string {
 		return signDownloadJWT(t, &tokens.FilePayload{
-			Payload: jwt.Payload{
-				IssuedAt:       jwt.NumericDate(issuedAt),
-				ExpirationTime: jwt.NumericDate(issuedAt.Add(5 * time.Minute)),
+			RegisteredClaims: jwt.RegisteredClaims{
+				IssuedAt:  jwt.NewNumericDate(issuedAt),
+				ExpiresAt: jwt.NewNumericDate(issuedAt.Add(5 * time.Minute)),
 			},
 			Scoped:     tokens.Scoped{Scope: string(scope)},
 			ServerUuid: serverID,

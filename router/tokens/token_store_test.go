@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +36,7 @@ func TestTokenRecordOutlivesExpiry(t *testing.T) {
 	ts := getTokenStore()
 	const key = "token-exp-2h"
 	t.Cleanup(func() { ts.delete(key) })
-	exp := jwt.NumericDate(time.Now().Add(2 * time.Hour))
+	exp := jwt.NewNumericDate(time.Now().Add(2 * time.Hour))
 
 	require.True(t, ts.IsValidTokenUntil(key, exp))
 	require.False(t, ts.IsValidTokenUntil(key, exp))

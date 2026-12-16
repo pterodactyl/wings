@@ -20,7 +20,7 @@ import (
 
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/memory"
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -177,15 +177,15 @@ func transferTestMultipart(t *testing.T, archive []byte, checksum string) (*byte
 func signTransferTestToken(t *testing.T, subject string) string {
 	t.Helper()
 
-	token, err := jwt.Sign(tokens.TransferPayload{
-		Payload: jwt.Payload{
-			Subject:        subject,
-			ExpirationTime: jwt.NumericDate(time.Now().Add(15 * time.Minute)),
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &tokens.TransferPayload{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   subject,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
 		},
 		Scoped: tokens.Scoped{Scope: string(tokens.ServerTransfer)},
-	}, config.GetJwtAlgorithm())
+	}).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
-	return string(token)
+	return token
 }
 
 // A receive whose checksum does not match does not leave the extracted files on
@@ -328,17 +328,17 @@ func TestPostTransfersRejectsMissingAuthAndWrongScope(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
 	// Valid JWT with wrong scope returns 403.
-	wrongScope, err := jwt.Sign(tokens.TransferPayload{
-		Payload: jwt.Payload{
-			Subject:        transferTestUUID,
-			ExpirationTime: jwt.NumericDate(time.Now().Add(15 * time.Minute)),
+	wrongScope, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &tokens.TransferPayload{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   transferTestUUID,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
 		},
 		Scoped: tokens.Scoped{Scope: string(tokens.BackupDownload)},
-	}, config.GetJwtAlgorithm())
+	}).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
 
 	req = httptest.NewRequest(http.MethodPost, "/api/transfers", nil)
-	req.Header.Set("Authorization", "Bearer "+string(wrongScope))
+	req.Header.Set("Authorization", "Bearer "+wrongScope)
 	w = httptest.NewRecorder()
 	h.router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusForbidden, w.Code)

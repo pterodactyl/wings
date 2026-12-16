@@ -21,7 +21,6 @@ import (
 	"github.com/acobaugh/osrelease"
 	"github.com/apex/log"
 	"github.com/creasty/defaults"
-	"github.com/gbrlsnchs/jwt/v3"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sys/unix"
 
@@ -42,7 +41,6 @@ var DefaultTLSConfig = &tls.Config{
 var (
 	mu            sync.RWMutex
 	_config       *Configuration
-	_jwtAlgo      *jwt.HMACSHA
 	_debugViaFlag bool
 )
 
@@ -461,13 +459,8 @@ func NewAtPath(path string) (*Configuration, error) {
 func Set(c *Configuration) {
 	mu.Lock()
 	defer mu.Unlock()
-	token := c.Token.Token
-	if token == "" {
+	if c.Token.Token == "" {
 		c.Token.Token = c.AuthenticationToken
-		token = c.Token.Token
-	}
-	if _config == nil || _config.Token.Token != token {
-		_jwtAlgo = jwt.NewHS256([]byte(token))
 	}
 	_config = c
 }
@@ -547,11 +540,15 @@ func Update(callback func(c *Configuration)) {
 	callback(_config)
 }
 
-// GetJwtAlgorithm returns the in-memory JWT algorithm.
-func GetJwtAlgorithm() *jwt.HMACSHA {
+// GetJwtSecret returns the HMAC signing key derived from the node's
+// authentication token.
+func GetJwtSecret() []byte {
 	mu.RLock()
 	defer mu.RUnlock()
-	return _jwtAlgo
+	if _config == nil {
+		return nil
+	}
+	return []byte(_config.Token.Token)
 }
 
 // WriteToDisk writes the configuration to the disk. This is a thread safe operation

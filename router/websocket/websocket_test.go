@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 
 	"github.com/pterodactyl/wings/config"
@@ -125,24 +125,24 @@ func signTokenFor(t *testing.T, forServer string, userUuid string, permissions .
 	// second precision.
 	now := time.Now().Add(time.Second * 2)
 	payload := tokens.WebsocketPayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(now),
-			ExpirationTime: jwt.NumericDate(now.Add(time.Minute * 10)),
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Minute * 10)),
 		},
 		Scoped:      tokens.Scoped{Scope: string(tokens.Websocket)},
 		UserUUID:    userUuid,
 		ServerUUID:  forServer,
 		Permissions: permissions,
 	}
-	b, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	b, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &payload).SignedString(config.GetJwtSecret())
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := NewTokenPayload(b)
+	parsed, err := NewTokenPayload([]byte(b))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b), parsed
+	return b, parsed
 }
 
 func TestAuthenticationRejectsTokenForDifferentServer(t *testing.T) {

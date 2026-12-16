@@ -645,7 +645,7 @@ func uploadAuthorized(token *tokens.UploadPayload, s *server.Server) bool {
 	if token.Denylisted() || s.IsSuspended() || s.IsInProtectedState() || s.Context().Err() != nil {
 		return false
 	}
-	if token.ExpirationTime != nil && time.Now().After(token.ExpirationTime.Time) {
+	if token.ExpiresAt != nil && time.Now().After(token.ExpiresAt.Time) {
 		return false
 	}
 	return true
@@ -695,8 +695,8 @@ func postServerUploadFiles(c *gin.Context) {
 	// Bound the upload lifetime to the token expiration (capped by maxUploadDuration).
 	middleware.ClearDeadlines(c)
 	deadline := time.Now().Add(maxUploadDuration)
-	if token.ExpirationTime != nil && token.ExpirationTime.Before(deadline) {
-		deadline = token.ExpirationTime.Time
+	if token.ExpiresAt != nil && token.ExpiresAt.Before(deadline) {
+		deadline = token.ExpiresAt.Time
 	}
 	rc := http.NewResponseController(c.Writer)
 	_ = rc.SetReadDeadline(deadline)

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -95,9 +95,9 @@ func (d *denylistTest) downloadToken(t *testing.T, file string) string {
 	t.Helper()
 	now := time.Now().Add(time.Second * 2)
 	payload := tokens.FilePayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(now),
-			ExpirationTime: jwt.NumericDate(now.Add(time.Minute * 15)),
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Minute * 15)),
 		},
 		Scoped:     tokens.Scoped{Scope: string(tokens.FileDownload)},
 		FilePath:   file,
@@ -105,9 +105,9 @@ func (d *denylistTest) downloadToken(t *testing.T, file string) string {
 		UserUuid:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 		UniqueId:   uuid.NewString(),
 	}
-	token, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &payload).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
-	return string(token)
+	return token
 }
 
 func TestFileRoutesRefuseDenylistedPaths(t *testing.T) {

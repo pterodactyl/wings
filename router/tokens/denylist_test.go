@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 type denylistable interface {
@@ -27,33 +27,33 @@ func resetDenylistState(t *testing.T, bootTime time.Time) {
 }
 
 func payloadsIssuedAt(issuedAt time.Time, serverUUID, userUUID string) map[string]denylistable {
-	payload := func() jwt.Payload {
-		return jwt.Payload{
-			IssuedAt: jwt.NumericDate(issuedAt),
-			JWTID:    "token-id",
+	claims := func() jwt.RegisteredClaims {
+		return jwt.RegisteredClaims{
+			IssuedAt: jwt.NewNumericDate(issuedAt),
+			ID:       "token-id",
 		}
 	}
 
 	return map[string]denylistable{
 		"websocket": &WebsocketPayload{
-			Payload:    payload(),
-			ServerUUID: serverUUID,
-			UserUUID:   userUUID,
+			RegisteredClaims: claims(),
+			ServerUUID:       serverUUID,
+			UserUUID:         userUUID,
 		},
 		"file download": &FilePayload{
-			Payload:    payload(),
-			ServerUuid: serverUUID,
-			UserUuid:   userUUID,
+			RegisteredClaims: claims(),
+			ServerUuid:       serverUUID,
+			UserUuid:         userUUID,
 		},
 		"backup download": &BackupPayload{
-			Payload:    payload(),
-			ServerUuid: serverUUID,
-			UserUuid:   userUUID,
+			RegisteredClaims: claims(),
+			ServerUuid:       serverUUID,
+			UserUuid:         userUUID,
 		},
 		"file upload": &UploadPayload{
-			Payload:    payload(),
-			ServerUuid: serverUUID,
-			UserUuid:   userUUID,
+			RegisteredClaims: claims(),
+			ServerUuid:       serverUUID,
+			UserUuid:         userUUID,
 		},
 	}
 }
@@ -106,12 +106,12 @@ func TestUserBoundPayloadsFailClosedWithoutRevocationClaims(t *testing.T) {
 			UserUuid:   "user",
 		},
 		"missing server UUID": &BackupPayload{
-			Payload:  jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt)},
-			UserUuid: "user",
+			RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(issuedAt)},
+			UserUuid:         "user",
 		},
 		"missing user UUID": &UploadPayload{
-			Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt)},
-			ServerUuid: "server",
+			RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(issuedAt)},
+			ServerUuid:       "server",
 		},
 	}
 
@@ -156,10 +156,10 @@ func TestWebsocketPayloadHasPermission(t *testing.T) {
 	resetDenylistState(t, issuedAt.Add(-time.Minute))
 
 	wildcard := &WebsocketPayload{
-		Payload:     jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt), JWTID: "jti-wildcard"},
-		ServerUUID:  "server",
-		UserUUID:    "user",
-		Permissions: []string{"*"},
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(issuedAt), ID: "jti-wildcard"},
+		ServerUUID:       "server",
+		UserUUID:         "user",
+		Permissions:      []string{"*"},
 	}
 
 	if !wildcard.HasPermission("control.console") {
@@ -175,10 +175,10 @@ func TestWebsocketPayloadHasPermission(t *testing.T) {
 	}
 
 	admin := &WebsocketPayload{
-		Payload:     jwt.Payload{IssuedAt: jwt.NumericDate(issuedAt), JWTID: "jti-admin"},
-		ServerUUID:  "server",
-		UserUUID:    "user",
-		Permissions: []string{"admin.websocket.errors"},
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(issuedAt), ID: "jti-admin"},
+		ServerUUID:       "server",
+		UserUUID:         "user",
+		Permissions:      []string{"admin.websocket.errors"},
 	}
 	if !admin.HasPermission("admin.websocket.errors") {
 		t.Fatal("expected explicit admin permission to be granted")
@@ -210,27 +210,27 @@ func TestDenyJTIAndSweepDenylists(t *testing.T) {
 	revokedAt := revokedAtVal.(time.Time)
 
 	oldPayload := &WebsocketPayload{
-		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt), JWTID: "revoked-jti"},
-		ServerUUID: "server",
-		UserUUID:   "user",
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(revokedAt), ID: "revoked-jti"},
+		ServerUUID:       "server",
+		UserUUID:         "user",
 	}
 	if !oldPayload.Denylisted() {
 		t.Fatal("expected token issued at JTI revocation time to be denied")
 	}
 
 	reissuedPayload := &WebsocketPayload{
-		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt.Add(time.Second)), JWTID: "revoked-jti"},
-		ServerUUID: "server",
-		UserUUID:   "user",
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(revokedAt.Add(time.Second)), ID: "revoked-jti"},
+		ServerUUID:       "server",
+		UserUUID:         "user",
 	}
 	if reissuedPayload.Denylisted() {
 		t.Fatal("expected token issued after JTI revocation time to be allowed")
 	}
 
 	otherPayload := &WebsocketPayload{
-		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(revokedAt), JWTID: "other-jti"},
-		ServerUUID: "server",
-		UserUUID:   "user",
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(revokedAt), ID: "other-jti"},
+		ServerUUID:       "server",
+		UserUUID:         "user",
 	}
 	if otherPayload.Denylisted() {
 		t.Fatal("expected unrelated JTI to be allowed")

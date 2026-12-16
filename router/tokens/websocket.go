@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/apex/log"
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // The time at which Wings was booted. No JWT's created before this time are allowed to
@@ -86,27 +86,27 @@ func DenyForServer(s string, u string) {
 
 // Checks if a user-bound JWT has been denied because it was issued before Wings
 // booted, or before the Panel revoked the user's access to a server.
-func isDenylisted(payload *jwt.Payload, serverUUID, userUUID string) bool {
+func isDenylisted(payload *jwt.RegisteredClaims, serverUUID, userUUID string) bool {
 	// A token without all of the claims needed to check revocation cannot be
 	// safely accepted.
 	if payload.IssuedAt == nil || serverUUID == "" || userUUID == "" {
 		return true
 	}
 
-	if payload.IssuedAt.Time.Before(wingsBootTime) {
+	if payload.IssuedAt.Before(wingsBootTime) {
 		return true
 	}
 
 	// This list is deprecated, but we maintain the check here so that custom
 	// instances are able to continue working. We'll remove it in a future release.
-	if t, ok := denylist.Load(payload.JWTID); ok {
-		if !payload.IssuedAt.Time.After(t.(time.Time)) {
+	if t, ok := denylist.Load(payload.ID); ok {
+		if !payload.IssuedAt.After(t.(time.Time)) {
 			return true
 		}
 	}
 
 	if t, ok := userDenylist.Load(strings.Join([]string{serverUUID, userUUID}, ":")); ok {
-		if !payload.IssuedAt.Time.After(t.(time.Time)) {
+		if !payload.IssuedAt.After(t.(time.Time)) {
 			return true
 		}
 	}
@@ -117,7 +117,7 @@ func isDenylisted(payload *jwt.Payload, serverUUID, userUUID string) bool {
 // WebsocketPayload defines the JWT payload for a websocket connection. This JWT is passed along to
 // the websocket after it has been connected to by sending an "auth" event.
 type WebsocketPayload struct {
-	jwt.Payload
+	jwt.RegisteredClaims
 	sync.RWMutex
 	Scoped
 
@@ -126,12 +126,12 @@ type WebsocketPayload struct {
 	Permissions []string `json:"permissions"`
 }
 
-// Returns the JWT payload.
-func (p *WebsocketPayload) GetPayload() *jwt.Payload {
+// Returns the JWT registered claims.
+func (p *WebsocketPayload) GetPayload() *jwt.RegisteredClaims {
 	p.RLock()
 	defer p.RUnlock()
 
-	return &p.Payload
+	return &p.RegisteredClaims
 }
 
 // Returns the UUID of the server associated with this JWT.
@@ -146,7 +146,7 @@ func (p *WebsocketPayload) GetServerUuid() string {
 // before Wings was booted, or because we have denied all tokens with the same JTI
 // occurring before a set time.
 func (p *WebsocketPayload) Denylisted() bool {
-	return isDenylisted(&p.Payload, p.ServerUUID, p.UserUUID)
+	return isDenylisted(&p.RegisteredClaims, p.ServerUUID, p.UserUUID)
 }
 
 // Checks if the given token payload has a permission string.

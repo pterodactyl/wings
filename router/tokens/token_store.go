@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -46,7 +46,7 @@ func (t *TokenStore) IsValidToken(token string) bool {
 // Checks if a token is valid or not, keeping the record of its use until at
 // least the token's own expiry (plus a small skew). Tokens without an expiry
 // are kept for the default period.
-func (t *TokenStore) IsValidTokenUntil(token string, exp *jwt.Time) bool {
+func (t *TokenStore) IsValidTokenUntil(token string, exp *jwt.NumericDate) bool {
 	now := time.Now()
 	ttl := tokenMinTTL
 	if exp != nil && !exp.IsZero() {

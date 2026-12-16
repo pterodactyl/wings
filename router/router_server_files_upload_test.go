@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -116,18 +116,18 @@ func (u *uploadTest) token(t *testing.T) string {
 	// second precision.
 	now := time.Now().Add(time.Second * 2)
 	payload := tokens.UploadPayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(now),
-			ExpirationTime: jwt.NumericDate(now.Add(time.Minute * 15)),
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Minute * 15)),
 		},
 		Scoped:     tokens.Scoped{Scope: string(tokens.FileUpload)},
 		ServerUuid: uploadTestServerUuid,
 		UserUuid:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 		UniqueId:   uuid.NewString(),
 	}
-	token, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &payload).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
-	return string(token)
+	return token
 }
 
 // upload posts the files, keyed by name, and returns the response status and
@@ -227,16 +227,16 @@ func TestUploadStopsWhenUserIsDeauthorizedMidStream(t *testing.T) {
 	// past IssuedAt before revoking so DenyForServer covers this token.
 	issuedAt := time.Now().Add(time.Second)
 	payload := tokens.UploadPayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(issuedAt),
-			ExpirationTime: jwt.NumericDate(issuedAt.Add(time.Minute * 15)),
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(issuedAt),
+			ExpiresAt: jwt.NewNumericDate(issuedAt.Add(time.Minute * 15)),
 		},
 		Scoped:     tokens.Scoped{Scope: string(tokens.FileUpload)},
 		ServerUuid: uploadTestServerUuid,
 		UserUuid:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 		UniqueId:   uuid.NewString(),
 	}
-	signed, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &payload).SignedString(config.GetJwtSecret())
 	require.NoError(t, err)
 
 	pr, pw := io.Pipe()

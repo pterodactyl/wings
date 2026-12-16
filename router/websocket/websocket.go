@@ -11,8 +11,8 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/pterodactyl/wings/internal/models"
@@ -68,7 +68,7 @@ func IsJwtError(err error) bool {
 		errors.Is(err, ErrJwtNoConnectPerm) ||
 		errors.Is(err, ErrJwtUuidMismatch) ||
 		errors.Is(err, ErrJwtOnDenylist) ||
-		errors.Is(err, jwt.ErrExpValidation)
+		errors.Is(err, jwt.ErrTokenExpired)
 }
 
 // NewTokenPayload parses a JWT into a websocket token payload.
@@ -244,8 +244,8 @@ func (h *Handler) validJwt() (*tokens.WebsocketPayload, error) {
 		return nil, ErrJwtNotPresent
 	}
 
-	if err := jwt.ExpirationTimeValidator(time.Now())(&j.Payload); err != nil {
-		return nil, err
+	if j.ExpiresAt != nil && !j.ExpiresAt.After(time.Now()) {
+		return nil, jwt.ErrTokenExpired
 	}
 
 	if j.Denylisted() {

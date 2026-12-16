@@ -1,29 +1,27 @@
 package tokens
 
 import (
-	"time"
-
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/pterodactyl/wings/config"
 )
 
 type TokenData interface {
-	GetPayload() *jwt.Payload
+	jwt.Claims
+	GetPayload() *jwt.RegisteredClaims
 }
 
-// Validates the provided JWT against the known secret for the Daemon and returns the
-// parsed data. This function DOES NOT validate that the token is valid for the connected
-// server, nor does it ensure that the user providing the token is able to actually do things.
-//
-// This simply returns a parsed token.
+// ParseToken validates the provided HS256 JWT against the node's authentication
+// token secret and populates data. This does not validate server ownership or
+// per-user permissions.
 func ParseToken(token []byte, data TokenData) error {
-	verifyOptions := jwt.ValidatePayload(
-		data.GetPayload(),
-		jwt.ExpirationTimeValidator(time.Now()),
+	_, err := jwt.ParseWithClaims(
+		string(token),
+		data,
+		func(*jwt.Token) (any, error) {
+			return config.GetJwtSecret(), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 	)
-
-	_, err := jwt.Verify(token, config.GetJwtAlgorithm(), &data, verifyOptions)
-
 	return err
 }
