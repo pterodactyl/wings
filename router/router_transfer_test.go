@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apex/log"
+	"github.com/apex/log/handlers/memory"
 	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,6 +88,8 @@ func newTransferHarness(t *testing.T, panel *transferTestPanel) *transferHarness
 	cfg.AuthenticationToken = "test-token"
 	cfg.System.Data = filepath.Join(root, "volumes")
 	cfg.System.MachineID.Enable = false
+	cfg.System.User.Uid = os.Getuid()
+	cfg.System.User.Gid = os.Getgid()
 	config.Set(cfg)
 
 	settings, err := json.Marshal(map[string]string{"uuid": transferTestUUID})
@@ -188,11 +193,26 @@ func signTransferTestToken(t *testing.T, subject string) string {
 func TestTransferChecksumMismatchRemovesExtractedFiles(t *testing.T) {
 	h := newTransferHarness(t, &transferTestPanel{})
 
+	handler := memory.New()
+	logger := log.Log.(*log.Logger)
+	prevHandler := logger.Handler
+	logger.Handler = handler
+	t.Cleanup(func() { logger.Handler = prevHandler })
+
 	archive := buildTransferTestArchive(t, map[string]string{"received.txt": "data"})
 	body, contentType := transferTestMultipart(t, archive, strings.Repeat("0", 64))
 
 	w := h.postTransfer(body, contentType, signTransferTestToken(t, transferTestUUID))
-	require.NotEqual(t, http.StatusOK, w.Code)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	sawChecksumMismatch := false
+	for _, entry := range handler.Entries {
+		if errField, ok := entry.Fields["error"]; ok && strings.Contains(fmt.Sprint(errField), "checksums don't match") {
+			sawChecksumMismatch = true
+			break
+		}
+	}
+	require.True(t, sawChecksumMismatch, "expected transfer to fail specifically on checksum mismatch")
 
 	_, err := os.Stat(filepath.Join(config.Get().System.Data, transferTestUUID, "received.txt"))
 	assert.True(t, os.IsNotExist(err), "a file from a failed receive is still on disk")

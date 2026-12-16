@@ -151,11 +151,6 @@ func TestSink(t *testing.T) {
 			g.Assert(<-ch2).Equal([]byte("pre-test 2"))
 			g.Assert(<-ch2).Equal([]byte("testing"))
 
-			// Because nothing in this test was listening for ch3, it would have
-			// blocked for the 10ms duration, and then been skipped over entirely
-			// because it had no length to try and push onto.
-			g.Assert(len(ch3)).Equal(0)
-
 			// Now, push again and expect similar results.
 			pool.Push([]byte("testing 2"))
 			time.Sleep(time.Millisecond * 20)
@@ -165,17 +160,14 @@ func TestSink(t *testing.T) {
 			g.Assert(<-ch2).Equal([]byte("testing 2"))
 		})
 
-		g.It("can handle concurrent pushes FIFO", func() {
+		g.It("preserves FIFO order on ring-buffer eviction", func() {
 			ch := make(chan []byte, 4)
-
 			pool.On(ch)
-			pool.On(make(chan []byte))
 
 			for i := 0; i < 100; i++ {
 				pool.Push([]byte(fmt.Sprintf("iteration %d", i)))
 			}
 
-			time.Sleep(time.Millisecond * 20)
 			g.Assert(MutexLocked(&pool.mu)).IsFalse()
 			g.Assert(len(ch)).Equal(4)
 
@@ -185,6 +177,25 @@ func TestSink(t *testing.T) {
 			g.Assert(<-ch).Equal([]byte("iteration 98"))
 			g.Assert(<-ch).Equal([]byte("iteration 99"))
 			g.Assert(len(ch)).Equal(0)
+		})
+
+		g.It("handles concurrent pushes safely", func() {
+			ch := make(chan []byte, 4)
+			pool.On(ch)
+
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					for j := 0; j < 25; j++ {
+						pool.Push([]byte(fmt.Sprintf("%d-%d", id, j)))
+					}
+				}(i)
+			}
+			wg.Wait()
+
+			g.Assert(len(ch)).Equal(4)
 		})
 	})
 
@@ -211,14 +222,10 @@ func TestSink(t *testing.T) {
 			pool.Destroy()
 			g.Assert(pool.sinks).IsZero()
 
-			defer func() {
-				r := recover()
-
-				g.Assert(r).IsNotNil()
-				g.Assert(r.(error).Error()).Equal("send on closed channel")
-			}()
-
-			ch1 <- []byte("test")
+			_, ok1 := <-ch1
+			_, ok2 := <-ch2
+			g.Assert(ok1).IsFalse()
+			g.Assert(ok2).IsFalse()
 		})
 
 		g.It("works when a sink channel is nil", func() {

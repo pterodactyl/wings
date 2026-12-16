@@ -14,10 +14,15 @@ import (
 // blockingStateEnvironment holds every call to State until it is released.
 type blockingStateEnvironment struct {
 	environment.ProcessEnvironment
+	entered chan struct{}
 	release chan struct{}
 }
 
 func (e *blockingStateEnvironment) State() string {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
 	<-e.release
 	return environment.ProcessRunningState
 }
@@ -31,7 +36,10 @@ func TestConsoleOutputIsCheckedAsItIsRead(t *testing.T) {
 
 	s, err := New(nil)
 	require.NoError(t, err)
-	env := &blockingStateEnvironment{release: make(chan struct{})}
+	env := &blockingStateEnvironment{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
 	s.Environment = env
 
 	done := make(chan struct{})
@@ -41,9 +49,14 @@ func TestConsoleOutputIsCheckedAsItIsRead(t *testing.T) {
 	}()
 
 	select {
+	case <-env.entered:
+	case <-time.After(time.Second):
+		t.Fatal("expected processConsoleOutputEvent to check environment state synchronously")
+	}
+	select {
 	case <-done:
 		t.Fatal("expected the line to be checked before the next one is read")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 
 	close(env.release)

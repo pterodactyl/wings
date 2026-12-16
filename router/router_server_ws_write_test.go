@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -72,15 +74,25 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *syncBuffer) HandleLog(e *log.Entry) error {
+	_, _ = fmt.Fprintf(b, "%s %v\n", e.Message, e.Fields)
+	return nil
+}
+
 // startBlockingWebsocketServer starts the websocket test server with a listener
-// whose connections can block writes. Panics recovered by the router are written
-// to the returned buffer.
+// whose connections can block writes. Panics recovered by Gin or HandleInbound
+// (via apex/log) are written to the returned buffer.
 func startBlockingWebsocketServer(t *testing.T) (string, *blockingListener, *syncBuffer) {
 	t.Helper()
 	recovered := &syncBuffer{}
 	previous := gin.DefaultErrorWriter
 	gin.DefaultErrorWriter = recovered
 	t.Cleanup(func() { gin.DefaultErrorWriter = previous })
+
+	logger := log.Log.(*log.Logger)
+	prevLogHandler := logger.Handler
+	logger.Handler = recovered
+	t.Cleanup(func() { logger.Handler = prevLogHandler })
 
 	manager, _ := newWebsocketTestManager(t)
 

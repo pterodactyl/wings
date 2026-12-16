@@ -7,35 +7,34 @@ import (
 	"github.com/franela/goblin"
 )
 
-func TestName(t *testing.T) {
+func TestConsoleThrottle(t *testing.T) {
 	g := goblin.Goblin(t)
 
-	g.Describe("ConsoleThrottler", func() {
-		g.It("keeps count of the number of overages in a time period", func() {
+	g.Describe("ConsoleThrottle", func() {
+		g.It("blocks messages once the per-period limit is exceeded", func() {
 			t := newConsoleThrottle(1, time.Second)
 			g.Assert(t.Allow()).IsTrue()
 			g.Assert(t.Allow()).IsFalse()
 			g.Assert(t.Allow()).IsFalse()
 		})
 
-		g.It("calls strike once per time period", func() {
-			t := newConsoleThrottle(1, time.Millisecond*20)
+		g.It("calls strike once per throttled period", func() {
+			t := newConsoleThrottle(1, time.Millisecond*50)
 
 			var times int
 			t.strike = func() {
-				times = times + 1
+				times++
 			}
 
-			t.Allow()
-			t.Allow()
-			t.Allow()
-			time.Sleep(time.Millisecond * 100)
-			t.Allow()
-			t.Reset()
-			t.Allow()
-			t.Allow()
-			t.Allow()
+			g.Assert(t.Allow()).IsTrue()
+			g.Assert(t.Allow()).IsFalse()
+			g.Assert(t.Allow()).IsFalse()
+			g.Assert(times).Equal(1)
 
+			time.Sleep(time.Millisecond * 80)
+			g.Assert(t.Allow()).IsTrue()
+			g.Assert(t.Allow()).IsFalse()
+			g.Assert(t.Allow()).IsFalse()
 			g.Assert(times).Equal(2)
 		})
 

@@ -136,11 +136,14 @@ func TestInstallContainerIsRestricted(t *testing.T) {
 	require.NotNil(t, hc.Resources.PidsLimit)
 	assert.GreaterOrEqual(t, *hc.Resources.PidsLimit, installerPidLimit)
 
+	foundInstallMount := false
 	for _, m := range hc.Mounts {
 		if m.Target == "/mnt/install" {
+			foundInstallMount = true
 			assert.True(t, m.ReadOnly, "the installation script should be mounted read-only")
 		}
 	}
+	require.True(t, foundInstallMount, "expected /mnt/install mount to be present")
 }
 
 // The install log records each environment variable exactly as it was passed to

@@ -162,8 +162,8 @@ func TestDownloadRefusesUnresolvableHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse("http://does-not-exist.invalid/file")
-	if err := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute(); !IsDownloadError(err) {
-		t.Fatalf("expected an unresolvable host to be refused, got %v", err)
+	if err := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute(); !errors.Is(err, ErrInvalidIPAddress) {
+		t.Fatalf("expected ErrInvalidIPAddress for unresolvable host, got %v", err)
 	}
 }
 

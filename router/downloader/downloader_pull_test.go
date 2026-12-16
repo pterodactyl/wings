@@ -1,8 +1,6 @@
 package downloader
 
 import (
-	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -48,33 +46,25 @@ func newPullTestServer(t *testing.T) *server.Server {
 	return s
 }
 
-// A file from a server that compresses responses for clients that accept gzip
-// can be pulled.
-func TestDownloadAcceptsGzipEncodedResponses(t *testing.T) {
+// The downloader disables transparent gzip negotiation so responses keep an
+// accurate Content-Length header for disk-space checks.
+func TestDownloadDisablesGzipNegotiation(t *testing.T) {
 	s := newPullTestServer(t)
 
 	payload := []byte(strings.Repeat("pull test payload\n", 4096))
-	var compressed bytes.Buffer
-	zw := gzip.NewWriter(&compressed)
-	_, err := zw.Write(payload)
-	require.NoError(t, err)
-	require.NoError(t, zw.Close())
-
+	var gotAcceptEncoding string
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := payload
-		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			body = compressed.Bytes()
-		}
+		gotAcceptEncoding = r.Header.Get("Accept-Encoding")
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-		_, _ = w.Write(body)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
 	}))
 	t.Cleanup(origin.Close)
 
 	u, err := url.Parse(origin.URL + "/payload.bin")
 	require.NoError(t, err)
 	require.NoError(t, New(s, DownloadRequest{Directory: "/", URL: u, FileName: "payload.bin"}).Execute())
+	require.NotContains(t, gotAcceptEncoding, "gzip")
 
 	got, err := os.ReadFile(filepath.Join(s.Filesystem().Path(), "payload.bin"))
 	require.NoError(t, err)

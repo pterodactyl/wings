@@ -192,7 +192,7 @@ func TestUploadRespectsDiskLimit(t *testing.T) {
 	u := newUploadTest(t, 10, 1)
 
 	status, _ := u.upload(t, map[string][]byte{"big.bin": bytes.Repeat([]byte("a"), 2<<20)})
-	require.GreaterOrEqual(t, status, http.StatusBadRequest)
+	require.Equal(t, http.StatusBadRequest, status)
 
 	_, err := os.Stat(filepath.Join(u.root, "uploads", "big.bin"))
 	require.ErrorIs(t, err, os.ErrNotExist)

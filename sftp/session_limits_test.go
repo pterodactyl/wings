@@ -112,14 +112,6 @@ func settledGoroutines() int {
 	return prev
 }
 
-// heapInUse returns the bytes of heap currently allocated.
-func heapInUse() uint64 {
-	runtime.GC()
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return m.HeapAlloc
-}
-
 // A session that has ended releases what it held, rather than waiting for the
 // user's access to be revoked.
 func TestSFTPSessionsReleaseTheirWatcherWhenClientCloses(t *testing.T) {
@@ -145,16 +137,14 @@ func TestSFTPSessionsReleaseTheirWatcherWhenClientCloses(t *testing.T) {
 
 	openSession()
 	before := settledGoroutines()
-	heapBefore := heapInUse()
 
 	const sessions = 30
 	for i := 0; i < sessions; i++ {
 		openSession()
 	}
 	after := settledGoroutines()
-	heapAfter := heapInUse()
 
-	t.Logf("%d sessions ended: goroutines %d -> %d, heap in use %d -> %d bytes", sessions, before, after, heapBefore, heapAfter)
+	t.Logf("%d sessions ended: goroutines %d -> %d", sessions, before, after)
 	require.LessOrEqual(t, after-before, 5, "a session that has ended should not leave a goroutine running")
 }
 
@@ -165,7 +155,6 @@ func TestSFTPChannelsForMissingServerAreRefused(t *testing.T) {
 	c := &SFTPServer{manager: server.NewEmptyManager(nil)}
 	client := dialSessionHarness(t, startSessionHarness(t, c, "00000000-0000-0000-0000-000000000000"))
 
-	before := settledGoroutines()
 	accepted := 0
 	for i := 0; i < 30; i++ {
 		sess, err := client.NewSession()
@@ -175,9 +164,7 @@ func TestSFTPChannelsForMissingServerAreRefused(t *testing.T) {
 		accepted++
 		t.Cleanup(func() { _ = sess.Close() })
 	}
-	after := settledGoroutines()
 
-	t.Logf("%d channels accepted for a missing server, goroutines %d -> %d", accepted, before, after)
 	require.Zero(t, accepted, "expected channels for a server that is not on this node to be refused")
 }
 
@@ -223,12 +210,18 @@ func TestOpenedFileHandlesAreLimitedPerSession(t *testing.T) {
 	handles[0] = f.(io.Closer)
 }
 
-// Connections for the same account share one limit.
+// Connections for the same authenticated user+server share one limit even when
+// connecting with different login usernames.
 func TestPerUserLimitUsesAuthenticatedAccount(t *testing.T) {
 	limits := defaultLimits
 	limits.maxPerUser = 2
 	addr := startTestServerWithAuth(t, limits, func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
-		return &ssh.Permissions{}, nil
+		return &ssh.Permissions{
+			Extensions: map[string]string{
+				"user": "3f1c2a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+				"uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		}, nil
 	})
 
 	connect := func(user string) (*ssh.Client, error) {
@@ -253,13 +246,13 @@ func TestPerUserLimitUsesAuthenticatedAccount(t *testing.T) {
 		}
 	}
 
-	for i := 0; i < 2; i++ {
-		client, err := connect("user.12345678")
+	for _, login := range []string{"alice.12345678", "bob.12345678"} {
+		client, err := connect(login)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = client.Close() })
 	}
 
-	third, err := connect("USER.12345678")
+	third, err := connect("charlie.12345678")
 	if err == nil {
 		t.Cleanup(func() { _ = third.Close() })
 		require.True(t, closedWithin(third, 3*time.Second), "a third connection for the same account should be closed")

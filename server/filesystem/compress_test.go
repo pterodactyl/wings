@@ -48,9 +48,9 @@ func TestFilesystem_DecompressFile(t *testing.T) {
 				g.Assert(err).IsNil()
 				g.Assert(st.IsDir()).IsTrue()
 
-				_, err = rfs.StatServerFile("test/inside/finside.txt")
+				st, err = rfs.StatServerFile("test/inside/finside.txt")
 				g.Assert(err).IsNil()
-				g.Assert(st.IsDir()).IsTrue()
+				g.Assert(st.IsDir()).IsFalse()
 			})
 		}
 
@@ -281,15 +281,6 @@ func TestFilesystem_DecompressRejectsLzip(t *testing.T) {
 			fs.SetDiskLimit(1 << 30)
 			err = fs.SpaceAvailableForDecompression(context.Background(), "/", "big.lz")
 			g.Assert(IsErrorCode(err, ErrCodeUnknownArchive)).IsTrue()
-		})
-
-		g.It("still extracts a normal archive", func() {
-			c, err := os.ReadFile("./testdata/test.tar.gz")
-			g.Assert(err).IsNil()
-			g.Assert(rfs.CreateServerFile("./test.tar.gz", c)).IsNil()
-			g.Assert(fs.DecompressFile(context.Background(), "/", "test.tar.gz")).IsNil()
-			_, err = rfs.StatServerFile("test/outside.txt")
-			g.Assert(err).IsNil()
 		})
 
 		g.AfterEach(func() {

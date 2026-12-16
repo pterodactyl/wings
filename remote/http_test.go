@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,20 +10,21 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func createTestClient(h http.HandlerFunc) (*client, *httptest.Server) {
+func createTestClient(t *testing.T, h http.HandlerFunc) *client {
+	t.Helper()
 	s := httptest.NewServer(h)
-	c := &client{
+	t.Cleanup(s.Close)
+	return &client{
 		httpClient:  s.Client(),
 		baseUrl:     s.URL,
 		maxAttempts: 1,
 		tokenId:     "testid",
 		token:       "testtoken",
 	}
-	return c, s
 }
 
 func TestRequest(t *testing.T) {
-	c, _ := createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	c := createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "application/vnd.pterodactyl.v1+json", r.Header.Get("Accept"))
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 		assert.Equal(t, "Bearer testid.testtoken", r.Header.Get("Authorization"))
@@ -33,23 +35,28 @@ func TestRequest(t *testing.T) {
 	r, err := c.requestOnce(context.Background(), "", "/test", nil)
 	assert.NoError(t, err)
 	assert.NotNil(t, r)
+	_ = r.Body.Close()
 }
 
 func TestSetCredentials(t *testing.T) {
 	var authorization []string
-	c, server := createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	c := createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		authorization = append(authorization, r.Header.Get("Authorization"))
 		rw.WriteHeader(http.StatusOK)
 	})
-	defer server.Close()
 
-	if _, err := c.requestOnce(context.Background(), http.MethodGet, "/test", nil); err != nil {
+	r, err := c.requestOnce(context.Background(), http.MethodGet, "/test", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = r.Body.Close()
+
 	c.SetCredentials("rotated-id", "rotated-token")
-	if _, err := c.requestOnce(context.Background(), http.MethodGet, "/test", nil); err != nil {
+	r, err = c.requestOnce(context.Background(), http.MethodGet, "/test", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = r.Body.Close()
 
 	assert.Equal(t, []string{
 		"Bearer testid.testtoken",
@@ -60,7 +67,7 @@ func TestSetCredentials(t *testing.T) {
 func TestRequestRetry(t *testing.T) {
 	// Test if the client attempts failed requests
 	i := 0
-	c, _ := createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	c := createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		if i < 1 {
 			rw.WriteHeader(http.StatusInternalServerError)
 		} else {
@@ -74,10 +81,11 @@ func TestRequestRetry(t *testing.T) {
 	assert.NotNil(t, r)
 	assert.Equal(t, http.StatusOK, r.StatusCode)
 	assert.Equal(t, 2, i)
+	_ = r.Body.Close()
 
 	// Test whether the client returns the last request after retry limit is reached
 	i = 0
-	c, _ = createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	c = createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		rw.WriteHeader(http.StatusInternalServerError)
 		i++
 	})
@@ -93,7 +101,7 @@ func TestRequestRetry(t *testing.T) {
 }
 
 func TestGet(t *testing.T) {
-	c, _ := createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	c := createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Len(t, r.URL.Query(), 1)
 		assert.Equal(t, "world", r.URL.Query().Get("hello"))
@@ -101,16 +109,21 @@ func TestGet(t *testing.T) {
 	r, err := c.Get(context.Background(), "/test", q{"hello": "world"})
 	assert.NoError(t, err)
 	assert.NotNil(t, r)
+	_ = r.Body.Close()
 }
 
 func TestPost(t *testing.T) {
 	test := map[string]string{
 		"hello": "world",
 	}
-	c, _ := createTestClient(func(rw http.ResponseWriter, r *http.Request) {
+	var got map[string]string
+	c := createTestClient(t, func(rw http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&got))
 	})
 	r, err := c.Post(context.Background(), "/test", test)
 	assert.NoError(t, err)
 	assert.NotNil(t, r)
+	_ = r.Body.Close()
+	assert.Equal(t, test, got)
 }

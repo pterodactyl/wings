@@ -166,12 +166,21 @@ func TestChmodThroughLinkLeavesOutsideFileUnchanged(t *testing.T) {
 
 // RemoveAll through a link only removes the link.
 func TestRemoveAllThroughLinkKeepsOutsideContents(t *testing.T) {
-	fs, outside := newLinkedRoot(t, true)
+	for _, mode := range []struct {
+		name    string
+		openat2 bool
+	}{{"openat2", true}, {"openat", false}} {
+		t.Run(mode.name, func(t *testing.T) {
+			fs, outside := newLinkedRoot(t, mode.openat2)
 
-	_ = fs.RemoveAll("link/sub")
-	require.DirExists(t, filepath.Join(outside, "sub"))
+			require.Error(t, fs.RemoveAll("link/sub"))
+			require.DirExists(t, filepath.Join(outside, "sub"))
 
-	_ = fs.RemoveAll("link")
-	require.FileExists(t, filepath.Join(outside, "file.txt"))
-	require.DirExists(t, filepath.Join(outside, "sub"))
+			require.NoError(t, fs.RemoveAll("link"))
+			_, err := fs.Lstat("link")
+			require.ErrorIs(t, err, ufs.ErrNotExist)
+			require.FileExists(t, filepath.Join(outside, "file.txt"))
+			require.DirExists(t, filepath.Join(outside, "sub"))
+		})
+	}
 }

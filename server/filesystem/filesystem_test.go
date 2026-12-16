@@ -84,12 +84,11 @@ func TestFilesystem_Openfile(t *testing.T) {
 	fs, rfs := NewFs()
 
 	g.Describe("File", func() {
-		g.It("returns custom error when file does not exist", func() {
+		g.It("returns not exist error when file does not exist", func() {
 			_, _, err := fs.File("foo/bar.txt")
 
 			g.Assert(err).IsNotNil()
-			// TODO
-			//g.Assert(IsErrorCode(err, ErrNotExist)).IsTrue()
+			g.Assert(errors.Is(err, ufs.ErrNotExist)).IsTrue()
 		})
 
 		g.It("returns file stat information", func() {
@@ -197,8 +196,6 @@ func TestFilesystem_Writefile(t *testing.T) {
 	fs, rfs := NewFs()
 
 	g.Describe("Open and WriteFile", func() {
-		buf := &bytes.Buffer{}
-
 		// Test that a file can be written to the disk and that the disk space used as a result
 		// is updated correctly in the end.
 		g.It("can create a new file", func() {
@@ -291,7 +288,6 @@ func TestFilesystem_Writefile(t *testing.T) {
 		})
 
 		g.AfterEach(func() {
-			buf.Truncate(0)
 			_ = fs.TruncateRootDirectory()
 		})
 	})
@@ -500,14 +496,18 @@ func TestFilesystem_Copy(t *testing.T) {
 		})
 
 		g.It("should create a copy of the file and increment the disk used", func() {
+			before := fs.CachedUsage()
+
 			err := fs.Copy("source.txt")
 			g.Assert(err).IsNil()
 
-			_, err = rfs.StatServerFile("source.txt")
+			st, err := rfs.StatServerFile("source.txt")
 			g.Assert(err).IsNil()
 
 			_, err = rfs.StatServerFile("source copy.txt")
 			g.Assert(err).IsNil()
+
+			g.Assert(fs.CachedUsage()).Equal(before + st.Size())
 		})
 
 		g.It("should create a copy of the file with a suffix if a copy already exists", func() {

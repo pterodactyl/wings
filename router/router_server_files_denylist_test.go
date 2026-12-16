@@ -1,8 +1,11 @@
 package router
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -135,9 +138,32 @@ func TestFileRoutesRefuseDenylistedPaths(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, status)
 	require.False(t, exists("new"))
 
-	// Compressing a denied file is not refused, but it is left out.
-	status, _ = d.do(t, http.MethodPost, "/compress", map[string]any{"root": "/", "files": []string{"blocked.txt", "open.txt"}})
+	// Compressing a denied file is not refused, but it is left out of the archive.
+	status, body = d.do(t, http.MethodPost, "/compress", map[string]any{"root": "/", "files": []string{"blocked.txt", "open.txt"}})
 	require.Equal(t, http.StatusOK, status)
+	var compressed struct {
+		Name string `json:"name"`
+	}
+	require.NoError(t, json.Unmarshal(body, &compressed))
+	require.NotEmpty(t, compressed.Name)
+	archiveFile, err := os.Open(filepath.Join(d.root, compressed.Name))
+	require.NoError(t, err)
+	defer archiveFile.Close()
+	gz, err := gzip.NewReader(archiveFile)
+	require.NoError(t, err)
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var archivedNames []string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		archivedNames = append(archivedNames, hdr.Name)
+	}
+	require.Contains(t, archivedNames, "open.txt")
+	require.NotContains(t, archivedNames, "blocked.txt")
 
 	// Downloads by token.
 	require.Equal(t, http.StatusForbidden, d.download(t, "/blocked.txt"))

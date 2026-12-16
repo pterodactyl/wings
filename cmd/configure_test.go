@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pterodactyl/wings/config"
@@ -64,7 +65,12 @@ func TestConfigureWritesToConfigPath(t *testing.T) {
 	panel := newFakePanel(t, `{"uuid":"11111111-2222-3333-4444-555555555555","token_id":"panel-id","token":"panel-token"}`)
 	useConfigureArgs(t, panel.URL, configurePath, globalPath)
 
-	configureCmdRun(nil, nil)
+	cmd := &cobra.Command{}
+	cmd.Flags().String("config", config.DefaultLocation, "")
+	cmd.Flags().String("config-path", config.DefaultLocation, "")
+	require.NoError(t, cmd.ParseFlags([]string{"--config", globalPath, "--config-path", configurePath}))
+
+	configureCmdRun(cmd, nil)
 
 	got, err := os.ReadFile(globalPath)
 	require.NoError(t, err)
@@ -74,6 +80,28 @@ func TestConfigureWritesToConfigPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "panel-token", cfg.AuthenticationToken)
 	require.Equal(t, panel.URL, cfg.PanelLocation)
+}
+
+func TestConfigureFallsBackToGlobalConfigFlag(t *testing.T) {
+	clearTokenEnvironment(t)
+	dir := t.TempDir()
+	defaultPath := filepath.Join(dir, "default.yml")
+	globalPath := filepath.Join(dir, "global.yml")
+
+	panel := newFakePanel(t, `{"uuid":"11111111-2222-3333-4444-555555555555","token_id":"panel-id","token":"panel-token"}`)
+	useConfigureArgs(t, panel.URL, defaultPath, globalPath)
+
+	cmd := &cobra.Command{}
+	cmd.Flags().String("config", defaultPath, "")
+	cmd.Flags().String("config-path", defaultPath, "")
+	require.NoError(t, cmd.ParseFlags([]string{"--config", globalPath}))
+
+	configureCmdRun(cmd, nil)
+
+	require.NoFileExists(t, defaultPath)
+	cfg, err := config.Load(globalPath)
+	require.NoError(t, err)
+	require.Equal(t, "panel-token", cfg.AuthenticationToken)
 }
 
 // The token from the Panel is used as it is.
