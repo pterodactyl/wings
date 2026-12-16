@@ -3,6 +3,8 @@ package sftp
 import (
 	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -121,36 +123,109 @@ func TestWriterDeniesWritesWhenServerEntersProtectedState(t *testing.T) {
 	}
 }
 
+// sendSetstatPacket sends a real SSH_FXP_SETSTAT packet over an in-memory pipe
+// to a pkgsftp.RequestServer backed by h and returns the SFTP status code.
+func sendSetstatPacket(t *testing.T, h *Handler, target string, flags uint32, attrs []byte) uint32 {
+	t.Helper()
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	rs := pkgsftp.NewRequestServer(serverConn, h.Handlers())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = rs.Serve()
+	}()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = rs.Close()
+		<-done
+	})
+
+	writePacket := func(payload []byte) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+		if _, err := clientConn.Write(hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := clientConn.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readPacket := func() []byte {
+		var hdr [4]byte
+		if _, err := io.ReadFull(clientConn, hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, binary.BigEndian.Uint32(hdr[:]))
+		if _, err := io.ReadFull(clientConn, buf); err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+
+	// SSH_FXP_INIT (type=1, version=3)
+	writePacket([]byte{1, 0, 0, 0, 3})
+	resp := readPacket()
+	if len(resp) < 5 || resp[0] != 2 {
+		t.Fatalf("expected SSH_FXP_VERSION, got %x", resp)
+	}
+
+	// SSH_FXP_SETSTAT (type=9, id=1, path, flags, attrs)
+	pkt := make([]byte, 0, 1+4+4+len(target)+4+len(attrs))
+	pkt = append(pkt, 9)
+	pkt = binary.BigEndian.AppendUint32(pkt, 1)
+	pkt = binary.BigEndian.AppendUint32(pkt, uint32(len(target)))
+	pkt = append(pkt, target...)
+	pkt = binary.BigEndian.AppendUint32(pkt, flags)
+	pkt = append(pkt, attrs...)
+	writePacket(pkt)
+
+	statusPkt := readPacket()
+	if len(statusPkt) < 9 || statusPkt[0] != 101 {
+		t.Fatalf("expected SSH_FXP_STATUS, got %x", statusPkt)
+	}
+	return binary.BigEndian.Uint32(statusPkt[5:9])
+}
+
 func TestHandlerRejectsMalformedSetstatAttributes(t *testing.T) {
 	srv, err := server.New(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Handler{
+	h := &Handler{
 		server:      srv,
 		permissions: []string{PermissionFileUpdate},
 		logger:      log.WithField("test", t.Name()),
 	}
-	request := pkgsftp.NewRequest("Setstat", "/")
-	request.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
 
-	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxBadMessage) {
-		t.Fatalf("expected bad message, got %v", err)
+	// SSH_FX_BAD_MESSAGE = 5
+	const sshFxBadMessage = 5
+
+	// SSH_FILEXFER_ATTR_SIZE (1) with empty attrs payload.
+	if code := sendSetstatPacket(t, h, "/", 1, nil); code != sshFxBadMessage {
+		t.Fatalf("expected SSH_FX_BAD_MESSAGE (%d), got %d", sshFxBadMessage, code)
 	}
 
-	request.Flags = sftpAttributeExtended
-	request.Attrs = make([]byte, 4)
-	binary.BigEndian.PutUint32(request.Attrs, ^uint32(0))
-	if err := h.Filecmd(request); !errors.Is(err, pkgsftp.ErrSSHFxBadMessage) {
-		t.Fatalf("expected extended attributes to be rejected, got %v", err)
+	// SSH_FILEXFER_ATTR_EXTENDED with huge extended count.
+	extAttrs := make([]byte, 4)
+	binary.BigEndian.PutUint32(extAttrs, ^uint32(0))
+	if code := sendSetstatPacket(t, h, "/", sftpAttributeExtended, extAttrs); code != sshFxBadMessage {
+		t.Fatalf("expected extended attributes to return SSH_FX_BAD_MESSAGE (%d), got %d", sshFxBadMessage, code)
 	}
 }
 
 func TestSetstatMode(t *testing.T) {
+	setSessionTestConfig(t)
+
 	tests := []struct {
 		name     string
 		mode     uint32
-		expected uint32
+		expected os.FileMode
 	}{
 		{name: "file permissions", mode: 0o600, expected: 0o600},
 		{name: "default permissions", mode: 0o000, expected: 0o644},
@@ -159,17 +234,37 @@ func TestSetstatMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			request := pkgsftp.NewRequest("Setstat", "/test")
-			request.Flags = 4 // SSH_FILEXFER_ATTR_PERMISSIONS
-			request.Attrs = make([]byte, 4)
-			binary.BigEndian.PutUint32(request.Attrs, tt.mode)
-
-			mode, err := setstatMode(request)
+			root := t.TempDir()
+			filePath := filepath.Join(root, "test")
+			if err := os.WriteFile(filePath, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fsys, err := filesystem.New(root, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if uint32(mode) != tt.expected {
-				t.Fatalf("expected mode %04o, got %04o", tt.expected, mode)
+			srv, err := server.New(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := &Handler{
+				server:      srv,
+				fs:          fsys,
+				permissions: []string{PermissionFileUpdate},
+				logger:      log.WithField("test", t.Name()),
+			}
+
+			attrs := make([]byte, 4)
+			binary.BigEndian.PutUint32(attrs, tt.mode)
+			if code := sendSetstatPacket(t, h, "/test", 4, attrs); code != 0 {
+				t.Fatalf("expected SSH_FX_OK (0), got %d", code)
+			}
+			st, err := os.Stat(filePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != tt.expected {
+				t.Fatalf("expected mode %04o, got %04o", tt.expected, st.Mode().Perm())
 			}
 		})
 	}
@@ -199,7 +294,7 @@ func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Handler{
+	h := &Handler{
 		server:      srv,
 		fs:          fsys,
 		permissions: []string{PermissionFileUpdate},
@@ -214,14 +309,12 @@ func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
 		{rel: "/subdir", abs: dirPath, want: 0o755},
 		{rel: "/run.sh", abs: filePath, want: 0o750},
 	} {
-		req := pkgsftp.NewRequest("Setstat", tc.rel)
-		req.Flags = 8 // SSH_FILEXFER_ATTR_ACMODTIME only
-		req.Attrs = make([]byte, 8)
-		binary.BigEndian.PutUint32(req.Attrs[0:4], 1700000000)
-		binary.BigEndian.PutUint32(req.Attrs[4:8], 1700000000)
+		attrs := make([]byte, 8)
+		binary.BigEndian.PutUint32(attrs[0:4], 1700000000)
+		binary.BigEndian.PutUint32(attrs[4:8], 1700000000)
 
-		if err := h.Filecmd(req); err != nil && !errors.Is(err, pkgsftp.ErrSSHFxOk) {
-			t.Fatalf("Setstat(%s) failed: %v", tc.rel, err)
+		if code := sendSetstatPacket(t, h, tc.rel, 8, attrs); code != 0 {
+			t.Fatalf("Setstat(%s) returned status %d", tc.rel, code)
 		}
 		st, err := os.Stat(tc.abs)
 		if err != nil {
@@ -229,6 +322,9 @@ func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
 		}
 		if st.Mode().Perm() != tc.want {
 			t.Fatalf("expected %s mode %04o to be preserved, got %04o", tc.rel, tc.want, st.Mode().Perm())
+		}
+		if st.ModTime().Unix() != 1700000000 {
+			t.Fatalf("expected %s mtime to be updated to 1700000000, got %d", tc.rel, st.ModTime().Unix())
 		}
 	}
 }
