@@ -189,3 +189,34 @@ func TestCommandIsNotAuthorizedByTokenForDifferentServer(t *testing.T) {
 		}
 	}
 }
+
+func TestLimiterUsesNormalizedEventKeys(t *testing.T) {
+	h, _ := setupHandler(t)
+
+	for i := 0; i < 50; i++ {
+		ev := Event("unknown-" + strings.Repeat("x", i+1))
+		if err := h.HandleInbound(context.Background(), Message{Event: ev}); err != nil {
+			t.Fatalf("unexpected error for unknown event: %v", err)
+		}
+	}
+
+	h.limiter.mu.RLock()
+	if len(h.limiter.throttles) != 0 {
+		h.limiter.mu.RUnlock()
+		t.Fatalf("expected unknown events not to populate throttle state, got %d entries", len(h.limiter.throttles))
+	}
+	h.limiter.mu.RUnlock()
+
+	for i := 0; i < 20; i++ {
+		_ = h.IsThrottled(Event("custom-" + strings.Repeat("y", i+1)))
+	}
+
+	h.limiter.mu.RLock()
+	defer h.limiter.mu.RUnlock()
+	if len(h.limiter.throttles) != 1 {
+		t.Fatalf("expected normalized default bucket in throttles, got %d entries", len(h.limiter.throttles))
+	}
+	if _, ok := h.limiter.throttles["_default"]; !ok {
+		t.Fatalf("expected _default key in throttles, got %v", h.limiter.throttles)
+	}
+}

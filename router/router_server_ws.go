@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -32,8 +33,28 @@ var (
 	// has to authenticate before it is closed.
 	websocketAuthenticationTimeout = 30 * time.Second
 
-	errTooManyWebsockets = errors.New("too many open websocket connections")
+	// maxWebsocketMessageSize is the maximum decompressed size of an inbound
+	// websocket message.
+	maxWebsocketMessageSize int64 = 32_768
+
+	errTooManyWebsockets        = errors.New("too many open websocket connections")
+	errWebsocketMessageTooLarge = errors.New("websocket message exceeds size limit")
 )
+
+func readWebsocketMessage(conn *ws.Conn, limit int64) (int, []byte, error) {
+	t, r, err := conn.NextReader()
+	if err != nil {
+		return 0, nil, err
+	}
+	p, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if int64(len(p)) > limit {
+		return 0, nil, errWebsocketMessageTooLarge
+	}
+	return t, p, nil
+}
 
 // getServerWebsocket returns a handler that upgrades a connection to a websocket
 // and passes events along between, allowing at most maxConnections authenticated
@@ -160,8 +181,12 @@ func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.
 	rl := rate.NewLimiter(rate.Every(time.Millisecond*200), 10)
 
 	for {
-		t, p, err := handler.Connection.ReadMessage()
+		t, p, err := readWebsocketMessage(handler.Connection, maxWebsocketMessageSize)
 		if err != nil {
+			if errors.Is(err, errWebsocketMessageTooLarge) {
+				_ = handler.SendClose(ws.CloseMessageTooBig, "message too large")
+				break
+			}
 			if ws.IsUnexpectedCloseError(err, expectedCloseCodes...) {
 				handler.Logger().WithField("error", err).Warn("error handling websocket message for server")
 			}
@@ -178,11 +203,8 @@ func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.
 
 		throttled = false
 
-		// If the message isn't a format we expect, or the length of the message is far larger
-		// than we'd ever expect, drop it. The websocket upgrader logic does enforce a maximum
-		// _compressed_ message size of 4Kb but that could decompress to a much larger amount
-		// of data.
-		if t != ws.TextMessage || len(p) > 32_768 {
+		// Drop non-text frames.
+		if t != ws.TextMessage {
 			continue
 		}
 

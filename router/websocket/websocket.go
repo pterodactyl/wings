@@ -337,10 +337,23 @@ func (h *Handler) setJwt(token *tokens.WebsocketPayload) {
 	h.Unlock()
 }
 
+func isKnownInboundEvent(e Event) bool {
+	switch e {
+	case AuthenticationEvent, SetStateEvent, SendServerLogsEvent, SendStatsEvent, SendCommandEvent:
+		return true
+	default:
+		return false
+	}
+}
+
 // HandleInbound handles an inbound socket request and route it to the proper action.
 func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 	if h.server.IsSuspended() {
 		return server.ErrSuspended
+	}
+
+	if !isKnownInboundEvent(m.Event) {
+		return nil
 	}
 
 	if h.IsThrottled(m.Event) {

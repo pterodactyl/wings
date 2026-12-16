@@ -229,3 +229,31 @@ func TestAuthenticatedWebsocketsAreLimited(t *testing.T) {
 		t.Fatal("expected new connections to be refused once the limit is reached")
 	}
 }
+
+func TestOversizedCompressedMessageClosesConnection(t *testing.T) {
+	url := startWebsocketTestServer(t)
+
+	dialer := ws.Dialer{EnableCompression: true}
+	conn, _, err := dialer.Dial(url, http.Header{"Origin": []string{"http://panel.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.EnableWriteCompression(true)
+
+	// Highly compressible payload that fits well below the compressed wire limit
+	// but exceeds the uncompressed message size limit.
+	payload := strings.Repeat("a", int(maxWebsocketMessageSize)+1024)
+	if err := conn.WriteMessage(ws.TextMessage, []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second * 3))
+	_, _, err = conn.ReadMessage()
+	if err == nil {
+		t.Fatal("expected server to close connection on oversized message")
+	}
+	if !ws.IsCloseError(err, ws.CloseMessageTooBig) {
+		t.Fatalf("expected CloseMessageTooBig, got %v", err)
+	}
+}
