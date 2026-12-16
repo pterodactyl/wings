@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"emperror.dev/errors"
@@ -268,7 +269,7 @@ func validateBackupDownloadUrl(raw string) error {
 	return nil
 }
 
-func backupRestoreHttpClient() http.Client {
+var sharedBackupRestoreTransport = sync.OnceValue(func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 30 * time.Second
@@ -303,8 +304,12 @@ func backupRestoreHttpClient() http.Client {
 		}
 		return nil, lastErr
 	}
+	return transport
+})
+
+func backupRestoreHttpClient() http.Client {
 	return http.Client{
-		Transport: transport,
+		Transport: sharedBackupRestoreTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return backupDownloadError("The provided backup link redirects too many times.")

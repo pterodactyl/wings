@@ -125,6 +125,12 @@ func postServerCommands(c *gin.Context) {
 	if err := c.BindJSON(&data); err != nil {
 		return
 	}
+	if len(data.Commands) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			"error": "Cannot send more than the maximum allowed number of commands in a single request.",
+		})
+		return
+	}
 
 	for _, command := range data.Commands {
 		if err := s.Environment.SendCommand(command); err != nil {
@@ -254,6 +260,12 @@ func postServerDenyWSTokens(c *gin.Context) {
 	}
 
 	if err := c.BindJSON(&data); err != nil {
+		return
+	}
+	if len(data.JTIs) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			"error": "Cannot deny more than the maximum allowed number of tokens in a single request.",
+		})
 		return
 	}
 

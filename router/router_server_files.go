@@ -474,6 +474,12 @@ func postServerCompressFiles(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			"error": "Cannot compress more than the maximum allowed number of files in a single request.",
+		})
+		return
+	}
 
 	if !s.Filesystem().HasSpaceAvailable(true) {
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{

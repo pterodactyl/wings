@@ -28,6 +28,9 @@ const (
 	sftpAttributeExtended     = 1 << 31
 	// maxOpenFiles is the number of files a session may have open at once.
 	maxOpenFiles = 64
+	// maxOpenDirHandles is the number of directory listing handles a session may
+	// keep open concurrently.
+	maxOpenDirHandles = 8
 )
 
 type Handler struct {
@@ -39,6 +42,7 @@ type Handler struct {
 	logger      *log.Entry
 	ro          bool
 	open        atomic.Int32
+	openDirs    atomic.Int32
 }
 
 // openFile returns a slot for a file opened by the session, or nil if the
@@ -49,6 +53,16 @@ func (h *Handler) openFile() *openFile {
 		return nil
 	}
 	return &openFile{release: func() { h.open.Add(-1) }}
+}
+
+// openDir returns a slot for an open directory listing handle, or nil if the
+// session already holds the maximum number of directory handles.
+func (h *Handler) openDir() *openFile {
+	if h.openDirs.Add(1) > maxOpenDirHandles {
+		h.openDirs.Add(-1)
+		return nil
+	}
+	return &openFile{release: func() { h.openDirs.Add(-1) }}
 }
 
 // openFile is a session's slot for an open file, released when it is closed.
@@ -397,7 +411,7 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 
 	switch request.Method {
 	case "List":
-		slot := h.openFile()
+		slot := h.openDir()
 		if slot == nil {
 			return nil, sftp.ErrSSHFxFailure
 		}

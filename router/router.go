@@ -29,6 +29,20 @@ var (
 	unauthenticatedTimeout = 30 * time.Second
 )
 
+// maxJSONRequestBodySize caps the request body size for JSON API endpoints.
+const maxJSONRequestBodySize int64 = 16 << 20
+
+// limitJSONBody bounds request bodies on JSON endpoints while exempting raw
+// file streaming routes.
+func limitJSONBody(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil && c.FullPath() != "/api/servers/:server/files/write" {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
+}
+
 // NewServer returns an HTTP server for the handler with the timeouts used by
 // Wings.
 func NewServer(addr string, handler http.Handler, tlsConfig *tls.Config) *http.Server {
@@ -100,7 +114,7 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 
 	// All the routes beyond this mount will use an authorization middleware
 	// and will not be accessible without the correct Authorization header provided.
-	protected := router.Use(middleware.RequireAuthorization())
+	protected := router.Use(middleware.RequireAuthorization(), limitJSONBody(maxJSONRequestBodySize))
 	protected.POST("/api/update", postUpdateConfiguration)
 	protected.GET("/api/system", getSystemInformation)
 	protected.GET("/api/servers", getAllServers)

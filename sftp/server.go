@@ -397,6 +397,7 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 				if !allowed {
 					return nil
 				}
+				defer srv.Sftp().Release(userUUID, connCtx)
 				go func() {
 					select {
 					case <-connCtx.Done():
@@ -477,6 +478,7 @@ func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, sr
 
 	if ctx == nil {
 		ctx = srv.Sftp().Context(handler.User())
+		defer srv.Sftp().Release(handler.User(), ctx)
 	}
 	if ctx.Err() != nil {
 		return nil

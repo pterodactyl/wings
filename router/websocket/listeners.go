@@ -76,7 +76,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	eventChan := make(chan []byte)
+	eventChan := make(chan []byte, 16)
 	logOutput := make(chan []byte, 8)
 	installOutput := make(chan []byte, 4)
 

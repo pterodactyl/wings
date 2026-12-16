@@ -12,7 +12,6 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"os"
-	"reflect"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -64,9 +63,6 @@ func (fs *UnixFS) walkDir(b []byte, pathBuf *[]byte, depth int, parentfd int, na
 	}
 
 	dirfd, err := fs.openat(parentfd, name, O_DIRECTORY|O_RDONLY, 0)
-	if dirfd != 0 {
-		defer unix.Close(dirfd)
-	}
 	if err != nil {
 		// Report the error to the callback, the same as a failed read below, so
 		// that it can decide whether to continue.
@@ -76,6 +72,7 @@ func (fs *UnixFS) walkDir(b []byte, pathBuf *[]byte, depth int, parentfd int, na
 		}
 		return err
 	}
+	defer unix.Close(dirfd)
 
 	dirs, err := fs.readDir(dirfd, name, b)
 	if err != nil {
@@ -147,38 +144,26 @@ func ReadDirMap[T any](fs *UnixFS, path string, fn func(DirEntry) (T, error)) ([
 // nameOffset is a compile time constant
 const nameOffset = int(unsafe.Offsetof(unix.Dirent{}.Name))
 
-func nameFromDirent(de *unix.Dirent) (name []byte) {
+func nameFromDirent(de *unix.Dirent) []byte {
 	// Because this GOOS' syscall.Dirent does not provide a field that specifies
 	// the name length, this function must first calculate the max possible name
 	// length, and then search for the NULL byte.
 	ml := int(de.Reclen) - nameOffset
-
-	// Convert syscall.Dirent.Name, which is array of int8, to []byte, by
-	// overwriting Cap, Len, and Data slice header fields to the max possible
-	// name length computed above, and finding the terminating NULL byte.
-	//
-	// TODO: is there an alternative to the deprecated SliceHeader?
-	// SliceHeader was mainly deprecated due to it being misused for avoiding
-	// allocations when converting a byte slice to a string, ref;
-	// https://go.dev/issue/53003
-	sh := (*reflect.SliceHeader)(unsafe.Pointer(&name)) //nolint:gosec,staticcheck // audited, deprecation tracked by the TODO above
-	sh.Cap = ml
-	sh.Len = ml
-	sh.Data = uintptr(unsafe.Pointer(&de.Name[0])) //nolint:gosec // audited, see above
-
-	if index := bytes.IndexByte(name, 0); index >= 0 {
-		// Found NULL byte; set slice's cap and len accordingly.
-		sh.Cap = index
-		sh.Len = index
-		return
+	if ml <= 0 {
+		return nil
+	}
+	if ml > len(de.Name) {
+		ml = len(de.Name)
 	}
 
-	// NOTE: This branch is not expected, but included for defensive
-	// programming, and provides a hard stop on the name based on the structure
-	// field array size.
-	sh.Cap = len(de.Name)
-	sh.Len = sh.Cap
-	return
+	// Convert unix.Dirent.Name to a byte slice bounded by both Reclen and the
+	// fixed array length before scanning for the terminating NUL byte.
+	//nolint:gosec // bounded by len(de.Name)
+	name := unsafe.Slice((*byte)(unsafe.Pointer(&de.Name[0])), ml)
+	if index := bytes.IndexByte(name, 0); index >= 0 {
+		return name[:index:index]
+	}
+	return name
 }
 
 // modeTypeFromDirent converts a syscall defined constant, which is in purview
@@ -258,9 +243,17 @@ func (fs *UnixFS) readDir(fd int, name string, b []byte) ([]DirEntry, error) {
 			workBuffer = scratchBuffer[:n] // trim work buffer to number of bytes read
 		}
 
+		if len(workBuffer) < nameOffset {
+			return nil, ensurePathError(unix.EINVAL, "getdents", name)
+		}
+
 		// "Go is like C, except that you just put `unsafe` all over the place".
+		sde = unix.Dirent{}
 		//nolint:gosec // bounded by the size of sde
 		copy((*[unsafe.Sizeof(unix.Dirent{})]byte)(unsafe.Pointer(&sde))[:], workBuffer)
+		if int(sde.Reclen) < nameOffset || int(sde.Reclen) > len(workBuffer) {
+			return nil, ensurePathError(unix.EINVAL, "getdents", name)
+		}
 		workBuffer = workBuffer[sde.Reclen:] // advance buffer for next iteration through loop
 
 		if sde.Ino == 0 {

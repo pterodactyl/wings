@@ -146,7 +146,7 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		fmt.Println("The authentication credentials provided were not valid.")
 		os.Exit(1)
 	} else if res.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(res.Body)
+		b, _ := io.ReadAll(io.LimitReader(res.Body, maxConfigurationResponseSize))
 
 		fmt.Println("An error occurred while processing this request.\n", string(b))
 		os.Exit(1)

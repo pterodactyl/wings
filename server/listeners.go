@@ -87,13 +87,18 @@ func (s *Server) StartEventListeners() {
 	limit := newDiskLimiter(s)
 
 	s.Log().Debug("registering event listeners: console, state, resources...")
-	s.Environment.Events().On(c)
+	envEvents := s.Environment.Events()
+	envEvents.On(c)
 	s.Environment.SetLogCallback(s.processConsoleOutputEvent)
 
 	go func() {
+		defer envEvents.Off(c)
 		for {
 			select {
-			case v := <-c:
+			case v, ok := <-c:
+				if !ok {
+					return
+				}
 				go func(v []byte, limit *diskSpaceLimiter) {
 					var e events.Event
 					if err := events.DecodeTo(v, &e); err != nil {

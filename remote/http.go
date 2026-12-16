@@ -244,16 +244,25 @@ func (r *Response) HasError() bool {
 	return r.StatusCode >= 300 || r.StatusCode < 200
 }
 
+const maxResponseBodySize = 16 << 20
+
 // Reads the body from the response and returns it, then replaces it on the response
 // so that it can be read again later. This does not close the response body, so any
 // functions calling this should be sure to manually defer a Body.Close() call.
 func (r *Response) Read() ([]byte, error) {
-	var b []byte
 	if r.Response == nil {
 		return nil, errors.New("remote: attempting to read missing response")
 	}
+	var b []byte
 	if r.Response.Body != nil {
-		b, _ = io.ReadAll(r.Response.Body)
+		var err error
+		b, err = io.ReadAll(io.LimitReader(r.Response.Body, maxResponseBodySize+1))
+		if err != nil {
+			return nil, errors.Wrap(err, "remote: failed to read response body")
+		}
+		if len(b) > maxResponseBodySize {
+			return nil, errors.New("remote: response body exceeds maximum allowed size")
+		}
 	}
 	r.Response.Body = io.NopCloser(bytes.NewBuffer(b))
 	return b, nil

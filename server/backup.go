@@ -50,9 +50,12 @@ func (s *Server) getServerwideIgnoredFiles() (string, error) {
 		// Don't read a symlinked ignore file, or a file larger than the maximum list size.
 		return "", nil
 	}
-	b, err := io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, filesystem.MaxIgnoreLength+1))
 	if err != nil {
 		return "", err
+	}
+	if len(b) > filesystem.MaxIgnoreLength {
+		return "", nil
 	}
 	if err := filesystem.ValidateIgnore(string(b)); err != nil {
 		return "", errors.WrapIf(err, "backup: invalid .pteroignore file")

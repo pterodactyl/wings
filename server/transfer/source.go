@@ -9,10 +9,22 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/pterodactyl/wings/internal/progress"
 )
+
+const maxTransferResponseSize = 1 << 20
+
+var transferHTTPClient = sync.OnceValue(func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 5 * time.Minute
+	return &http.Client{
+		Transport: transport,
+		Timeout:   0,
+	}
+})
 
 // PushArchiveToTarget POSTs the archive to the target node and returns the
 // response body.
@@ -138,8 +150,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 	}
 
 	t.Log().Debug("sending archive to destination")
-	client := http.Client{Timeout: 0}
-	res, err := client.Do(req)
+	res, err := transferHTTPClient().Do(req)
 	if err != nil {
 		cleanupStream()
 		t.Log().Debug("error while sending archive to destination")
@@ -165,7 +176,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 		}
 		t.Log().Debug("received response from destination")
 
-		v, err := io.ReadAll(res.Body)
+		v, err := io.ReadAll(io.LimitReader(res.Body, maxTransferResponseSize))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
 		}

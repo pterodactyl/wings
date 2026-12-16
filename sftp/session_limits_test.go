@@ -367,7 +367,7 @@ func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
 		}
 	})
 
-	for i := 0; i < maxOpenFiles*2; i++ {
+	for i := 0; i < maxOpenDirHandles*2; i++ {
 		l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
 		if err != nil {
 			break
@@ -376,7 +376,7 @@ func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
 		require.True(t, ok, "directory lister should implement io.Closer")
 		handles = append(handles, c)
 	}
-	require.Len(t, handles, maxOpenFiles)
+	require.Len(t, handles, maxOpenDirHandles)
 
 	require.NoError(t, handles[0].Close())
 	l, err := h.Filelist(&pkgsftp.Request{Method: "List", Filepath: "/"})
@@ -402,4 +402,12 @@ func TestEventHandlerDeduplicatesRepeatedWrites(t *testing.T) {
 	require.False(t, eh.isDuplicateWrite(server.ActivitySftpWrite, FileAction{Entity: "/b.txt"}))
 	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
 	require.False(t, eh.isDuplicateWrite(server.ActivitySftpDelete, FileAction{Entity: "/a.txt"}))
+}
+
+func TestListerAtNegativeOffsetReturnsEOF(t *testing.T) {
+	l := ListerAt{nil}
+	buf := make([]os.FileInfo, 2)
+	n, err := l.ListAt(buf, -1)
+	require.Equal(t, 0, n)
+	require.ErrorIs(t, err, io.EOF)
 }

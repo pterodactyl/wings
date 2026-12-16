@@ -3,6 +3,7 @@ package tokens
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apex/log"
@@ -26,8 +27,40 @@ var wingsBootTime = time.Now()
 // is booted this listing is fetched from the panel and the Websocket is dynamically updated.
 //
 // deprecated: prefer use of userDenylist
-var denylist sync.Map
-var userDenylist sync.Map
+var (
+	denylist          sync.Map
+	userDenylist      sync.Map
+	denylistLastSweep atomic.Int64
+)
+
+const (
+	denylistRetention     = 24 * time.Hour
+	denylistSweepInterval = time.Hour
+)
+
+func sweepDenylists(now time.Time) {
+	last := denylistLastSweep.Load()
+	nowNs := now.UnixNano()
+	if nowNs-last < int64(denylistSweepInterval) {
+		return
+	}
+	if !denylistLastSweep.CompareAndSwap(last, nowNs) {
+		return
+	}
+	cutoff := now.Add(-denylistRetention)
+	denylist.Range(func(key, value any) bool {
+		if t, ok := value.(time.Time); ok && t.Before(cutoff) {
+			denylist.Delete(key)
+		}
+		return true
+	})
+	userDenylist.Range(func(key, value any) bool {
+		if t, ok := value.(time.Time); ok && t.Before(cutoff) {
+			userDenylist.Delete(key)
+		}
+		return true
+	})
+}
 
 // Adds a JTI to the denylist by marking any JWTs generated before the current time as
 // being invalid if they use the same JTI.
@@ -36,7 +69,9 @@ var userDenylist sync.Map
 func DenyJTI(jti string) {
 	log.WithField("jti", jti).Debugf("adding \"%s\" to JTI denylist", jti)
 
-	denylist.Store(jti, time.Now())
+	now := time.Now()
+	denylist.Store(jti, now)
+	sweepDenylists(now)
 }
 
 // DenyForServer adds a user UUID to the denylist marking any existing JWTs issued
@@ -44,7 +79,9 @@ func DenyJTI(jti string) {
 func DenyForServer(s string, u string) {
 	log.WithField("user_uuid", u).WithField("server_uuid", s).Debugf("denying all JWTs created at or before current time for user \"%s\"", u)
 
-	userDenylist.Store(strings.Join([]string{s, u}, ":"), time.Now())
+	now := time.Now()
+	userDenylist.Store(strings.Join([]string{s, u}, ":"), now)
+	sweepDenylists(now)
 }
 
 // Checks if a user-bound JWT has been denied because it was issued before Wings

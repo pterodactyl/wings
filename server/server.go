@@ -19,6 +19,7 @@ import (
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/events"
+	"github.com/pterodactyl/wings/internal/models"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server/filesystem"
 	"github.com/pterodactyl/wings/system"
@@ -113,7 +114,9 @@ func (s *Server) CleanupForDestroy() {
 	s.Events().Destroy()
 	s.DestroyAllSinks()
 	s.Websockets().CancelAll()
+	s.Sftp().CancelAll()
 	s.powerLock.Destroy()
+	models.ForgetServerActivity(s.ID())
 }
 
 // ID returns the UUID for the server instance.

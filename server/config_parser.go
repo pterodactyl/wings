@@ -42,10 +42,17 @@ func (s *Server) UpdateConfigurationFiles() {
 				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to open file for configuration")
 				return
 			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = file.Close()
+				}
+			}()
 
 			if err := f.Parse(file); err != nil {
 				s.Log().WithField("error", err).Error("failed to parse and update server configuration file")
 			}
+			closed = true
 			if err := file.Close(); err != nil {
 				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to close configuration file")
 			}

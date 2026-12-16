@@ -13,6 +13,7 @@ const revocationRetention = 10 * time.Minute
 type ctxHolder struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	refs   int
 }
 
 type ContextBag struct {
@@ -32,12 +33,15 @@ func NewContextBag(ctx context.Context) *ContextBag {
 }
 
 func (cb *ContextBag) contextLocked(key string) context.Context {
-	if _, ok := cb.items[key]; !ok {
-		ctx, cancel := context.WithCancel(cb.ctx) //nolint:gosec // cancel is stored and called by Cancel or CancelAll
-		cb.items[key] = ctxHolder{ctx, cancel}
+	h, ok := cb.items[key]
+	if !ok {
+		ctx, cancel := context.WithCancel(cb.ctx) //nolint:gosec // cancel is stored and called by Release, Cancel, or CancelAll
+		h = ctxHolder{ctx: ctx, cancel: cancel}
 	}
+	h.refs++
+	cb.items[key] = h
 
-	return cb.items[key].ctx
+	return h.ctx
 }
 
 // Context returns a context for the given key. If a value already exists in the
@@ -67,6 +71,25 @@ func (cb *ContextBag) ContextSince(key string, since time.Time) (context.Context
 	}
 
 	return cb.contextLocked(key), true
+}
+
+// Release decrements the reference count for key if ctx is still the active
+// context for that key, canceling and removing it once no holders remain.
+func (cb *ContextBag) Release(key string, ctx context.Context) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	h, ok := cb.items[key]
+	if !ok || h.ctx != ctx {
+		return
+	}
+	h.refs--
+	if h.refs <= 0 {
+		h.cancel()
+		delete(cb.items, key)
+		return
+	}
+	cb.items[key] = h
 }
 
 func (cb *ContextBag) Cancel(key string) {
@@ -101,4 +124,5 @@ func (cb *ContextBag) CancelAll() {
 	}
 
 	cb.items = make(map[string]ctxHolder)
+	cb.revoked = make(map[string]time.Time)
 }

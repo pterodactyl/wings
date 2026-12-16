@@ -381,11 +381,25 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 	// Ensure the XML is indented properly.
 	doc.Indent(2)
 
-	var buf bytes.Buffer
-	if _, err := doc.WriteTo(&buf); err != nil {
+	buf := &limitedBuffer{limit: maxConfigFileSize}
+	if _, err := doc.WriteTo(buf); err != nil {
 		return err
 	}
 	return rewrite(file, buf.Bytes())
+}
+
+// limitedBuffer caps buffered writes to limit bytes so serialized output cannot
+// grow without bound.
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int64
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(b.Len())+int64(len(p)) > b.limit {
+		return 0, errors.New("parser: serialized configuration exceeds maximum allowed size")
+	}
+	return b.Buffer.Write(p)
 }
 
 // Parses an ini file.

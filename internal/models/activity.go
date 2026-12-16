@@ -32,6 +32,14 @@ func ShouldPruneServerActivity(serverUUID string) bool {
 	return v.(*atomic.Uint64).Add(1)%activityPruneCheckInterval == 0
 }
 
+// ForgetServerActivity removes any in-memory activity counter tracked for a
+// deleted server.
+func ForgetServerActivity(serverUUID string) {
+	if serverUUID != "" {
+		serverActivityInserts.Delete(serverUUID)
+	}
+}
+
 // PruneServerActivity removes the oldest stored activity rows for a single
 // server when its row count exceeds limit.
 func PruneServerActivity(db *gorm.DB, serverUUID string, limit int64) (int64, error) {
