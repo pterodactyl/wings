@@ -13,8 +13,8 @@ import (
 const (
 	// MaxStoredActivityPerServer is the maximum number of unsent activity rows
 	// kept for a single server.
-	MaxStoredActivityPerServer int64 = 10_000
-	activityPruneCheckInterval       = 256
+	MaxStoredActivityPerServer int64  = 10_000
+	activityPruneCheckInterval uint64 = 256
 )
 
 var serverActivityInserts sync.Map

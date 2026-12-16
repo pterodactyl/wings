@@ -90,9 +90,9 @@ type SFTPServer struct {
 	// once, or zero for no limit.
 	MaxConnections int
 
-	limits          connectionLimits
-	pending         connectionCounter
-	sessions        connectionCounter
+	limits   connectionLimits
+	pending  connectionCounter
+	sessions connectionCounter
 	// Dropped connections are logged separately for each reason, so that one
 	// reason does not hide the other.
 	droppedPending  droppedLog
@@ -465,7 +465,17 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 // Handle spins up a SFTP server instance for the authenticated user's server allowing
 // them access to the underlying filesystem.
 func (c *SFTPServer) Handle(conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {
-	return c.handleSession(nil, conn, srv, channel)
+	defer channel.Close()
+
+	handler, err := NewHandler(conn, srv)
+	if err != nil {
+		return errors.WithStackIf(err)
+	}
+
+	ctx := srv.Sftp().Context(handler.User())
+	defer srv.Sftp().Release(handler.User(), ctx)
+
+	return c.serveSession(ctx, conn, srv, channel, handler)
 }
 
 func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {
@@ -480,6 +490,10 @@ func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, sr
 		ctx = srv.Sftp().Context(handler.User())
 		defer srv.Sftp().Release(handler.User(), ctx)
 	}
+	return c.serveSession(ctx, conn, srv, channel, handler)
+}
+
+func (c *SFTPServer) serveSession(ctx context.Context, conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel, handler *Handler) error {
 	if ctx.Err() != nil {
 		return nil
 	}

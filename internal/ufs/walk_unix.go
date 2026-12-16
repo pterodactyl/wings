@@ -86,8 +86,6 @@ func (fs *UnixFS) walkDir(b []byte, pathBuf *[]byte, depth int, parentfd int, na
 		}
 	}
 
-	// Allow rel to be garbage collected before descending deeper.
-	rel = ""
 	prevLen := len(*pathBuf)
 	for _, d1 := range dirs {
 		childName := d1.Name()
