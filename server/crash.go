@@ -48,8 +48,9 @@ func (s *Server) handleServerCrash() error {
 	// No point in doing anything here if the server isn't currently offline, there
 	// is no reason to do a crash detection event. If the server crash detection is
 	// disabled we want to skip anything after this as well.
-	if s.Environment.State() != environment.ProcessOfflineState || !s.Config().CrashDetectionEnabled {
-		if !s.Config().CrashDetectionEnabled {
+	crashDetectionEnabled := s.cfg.snapshot().CrashDetectionEnabled
+	if s.Environment.State() != environment.ProcessOfflineState || !crashDetectionEnabled {
+		if !crashDetectionEnabled {
 			s.Log().Debug("server triggered crash detection but handler is disabled for server process")
 			s.PublishConsoleOutputFromDaemon("Aborting automatic restart, crash detection is disabled for this instance.")
 		}

@@ -23,6 +23,7 @@ var specialPurposePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("203.0.113.0/24"),  // Documentation (TEST-NET-3)
 	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
 	netip.MustParsePrefix("::/96"),           // IPv4-compatible (deprecated)
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated (SIIT)
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // Local-use IPv4/IPv6 translation
 	netip.MustParsePrefix("100::/64"),        // Discard-only
 	netip.MustParsePrefix("2001::/23"),       // IETF protocol assignments (including Teredo)

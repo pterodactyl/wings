@@ -147,17 +147,18 @@ func (s *Server) Context() context.Context {
 // Returns all of the environment variables that should be assigned to a running
 // server instance.
 func (s *Server) GetEnvironmentVariables() []string {
+	cfg := s.cfg.snapshot()
 	out := []string{
 		// TODO: allow this to be overridden by the user.
 		fmt.Sprintf("TZ=%s", config.Get().System.Timezone),
-		fmt.Sprintf("STARTUP=%s", s.Config().Invocation),
-		fmt.Sprintf("SERVER_MEMORY=%d", s.MemoryLimit()),
-		fmt.Sprintf("SERVER_IP=%s", s.Config().Allocations.DefaultMapping.Ip),
-		fmt.Sprintf("SERVER_PORT=%d", s.Config().Allocations.DefaultMapping.Port),
+		fmt.Sprintf("STARTUP=%s", cfg.Invocation),
+		fmt.Sprintf("SERVER_MEMORY=%d", cfg.Build.MemoryLimit),
+		fmt.Sprintf("SERVER_IP=%s", cfg.Allocations.DefaultMapping.Ip),
+		fmt.Sprintf("SERVER_PORT=%d", cfg.Allocations.DefaultMapping.Port),
 	}
 
 eloop:
-	for k := range s.Config().EnvVars {
+	for k := range cfg.EnvVars {
 		// Don't allow any environment variables that we have already set above.
 		for _, e := range out {
 			if strings.HasPrefix(e, strings.ToUpper(k)+"=") {
@@ -165,7 +166,7 @@ eloop:
 			}
 		}
 
-		out = append(out, fmt.Sprintf("%s=%s", strings.ToUpper(k), s.Config().EnvVars.Get(k)))
+		out = append(out, fmt.Sprintf("%s=%s", strings.ToUpper(k), cfg.EnvVars.Get(k)))
 	}
 
 	return out
@@ -235,6 +236,20 @@ func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) e
 	if id := s.ID(); id != "" && id != c.Uuid {
 		return errors.New("server: configuration returned by the Panel is for a different server")
 	}
+	if cfg.ProcessConfiguration == nil {
+		return errors.New("server: configuration returned by the Panel is missing process configuration")
+	}
+
+	// Filter out any nil startup matchers so console matching never dereferences nil.
+	if len(cfg.ProcessConfiguration.Startup.Done) > 0 {
+		done := make([]*remote.OutputLineMatcher, 0, len(cfg.ProcessConfiguration.Startup.Done))
+		for _, m := range cfg.ProcessConfiguration.Startup.Done {
+			if m != nil {
+				done = append(done, m)
+			}
+		}
+		cfg.ProcessConfiguration.Startup.Done = done
+	}
 
 	s.cfg.mu.Lock()
 	defer s.cfg.mu.Unlock()
@@ -280,7 +295,9 @@ func (s *Server) CreateEnvironment() error {
 
 // Checks if the server is marked as being suspended or not on the system.
 func (s *Server) IsSuspended() bool {
-	return s.Config().Suspended
+	s.cfg.mu.RLock()
+	defer s.cfg.mu.RUnlock()
+	return s.cfg.Suspended
 }
 
 func (s *Server) ProcessConfiguration() *remote.ProcessConfiguration {

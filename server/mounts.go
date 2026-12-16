@@ -74,7 +74,8 @@ func (s *Server) customMounts() []environment.Mount {
 	// Resolving the allowed mounts touches the filesystem, which can block if one
 	// of them is on a network share that is down, so only do it for servers that
 	// have mounts.
-	if len(s.Config().Mounts) == 0 {
+	serverMounts := s.cfg.snapshot().Mounts
+	if len(serverMounts) == 0 {
 		return nil
 	}
 
@@ -94,7 +95,7 @@ func (s *Server) customMounts() []environment.Mount {
 		allowed = append(allowed, resolved)
 	}
 
-	for _, m := range s.Config().Mounts {
+	for _, m := range serverMounts {
 		source := filepath.Clean(m.Source)
 		target := filepath.Clean(m.Target)
 

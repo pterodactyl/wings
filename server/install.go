@@ -38,7 +38,7 @@ func (s *Server) Install() error {
 
 func (s *Server) install(reinstall bool) error {
 	var err error
-	if !s.Config().SkipEggScripts {
+	if !s.cfg.snapshot().SkipEggScripts {
 		// Send the start event so the Panel can automatically update. We don't
 		// send this unless the process is actually going to run, otherwise all
 		// sorts of weird rapid UI behavior happens since there isn't an actual
@@ -368,6 +368,9 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return err
 	}
+	if reader != nil {
+		defer reader.Close()
+	}
 
 	f, err := os.OpenFile(ip.GetLogPath(), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -407,8 +410,10 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 		return err
 	}
 
-	if _, err := io.Copy(f, reader); err != nil {
-		return err
+	if reader != nil {
+		if _, err := io.Copy(f, reader); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -561,10 +566,8 @@ func (ip *InstallationProcess) StreamOutput(ctx context.Context, id string) erro
 func (ip *InstallationProcess) resourceLimits() container.Resources {
 	limits := config.Get().Docker.InstallerLimits
 
-	// Create a copy of the configuration, so we're not accidentally making
-	// changes to the underlying server build data.
-	c := *ip.Server.Config()
-	cfg := c.Build
+	// Read a snapshot of the server build configuration under the lock.
+	cfg := ip.Server.cfg.snapshot().Build
 	if cfg.MemoryLimit < limits.Memory {
 		cfg.MemoryLimit = limits.Memory
 	}

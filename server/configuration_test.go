@@ -64,6 +64,8 @@ func TestSyncWithConfigurationWhileReading(t *testing.T) {
 				for j := 0; j < 500; j++ {
 					_ = s.DiskSpace()
 					_ = s.Config().GetUuid()
+					_ = s.IsSuspended()
+					_ = s.GetEnvironmentVariables()
 					_ = s.cfg.snapshot()
 				}
 			}()
@@ -99,5 +101,33 @@ func TestConfigurationSnapshotJSON(t *testing.T) {
 	}
 	if _, ok := v["build"]; !ok {
 		t.Fatalf("expected build at the top level of the configuration, got %s", b)
+	}
+}
+
+func TestSyncWithConfigurationRejectsNilProcessConfiguration(t *testing.T) {
+	setTestConfig(t)
+	s, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := json.Marshal(map[string]any{"uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"})
+	if err := s.SyncWithConfiguration(remote.ServerConfigurationResponse{Settings: settings}); err == nil {
+		t.Fatal("expected nil process configuration to be rejected")
+	}
+}
+
+func TestSyncWithConfigurationFiltersNilDoneMatchers(t *testing.T) {
+	setTestConfig(t)
+	s, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := diskSpaceConfiguration(t, 1)
+	cfg.ProcessConfiguration.Startup.Done = []*remote.OutputLineMatcher{nil}
+	if err := s.SyncWithConfiguration(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.ProcessConfiguration().Startup.Done) != 0 {
+		t.Fatalf("expected nil done matchers to be filtered, got %d", len(s.ProcessConfiguration().Startup.Done))
 	}
 }

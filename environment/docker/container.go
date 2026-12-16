@@ -212,8 +212,12 @@ func (e *Environment) Create() error {
 		return errors.WrapIf(err, "environment/docker: failed to inspect container")
 	}
 
+	e.mu.RLock()
+	image := e.meta.Image
+	e.mu.RUnlock()
+
 	// Try to pull the requested image before creating the container.
-	if err := e.ensureImageExists(e.meta.Image); err != nil {
+	if err := e.ensureImageExists(image); err != nil {
 		return errors.WithStackIf(err)
 	}
 
@@ -247,8 +251,8 @@ func (e *Environment) Create() error {
 		OpenStdin:    true,
 		Tty:          true,
 		ExposedPorts: a.Exposed(),
-		Image:        strings.TrimPrefix(e.meta.Image, "~"),
-		Env:          e.Configuration.EnvironmentVariables(),
+		Image:        strings.TrimPrefix(image, "~"),
+		Env:          evs,
 		Labels:       labels,
 	}
 

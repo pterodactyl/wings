@@ -335,6 +335,10 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		}
 
 		path := "./" + strings.ReplaceAll(replacement.Match, ".", "/")
+		compiledPath, err := etree.CompilePath(path)
+		if err != nil {
+			return errors.Wrap(err, "parser: invalid xml match path")
+		}
 
 		// If we're not doing a wildcard replacement go ahead and create the
 		// missing element if we cannot find it yet.
@@ -349,7 +353,11 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 			// 1 because an XML document can only contain a single root element, and from there we'll
 			// work our way down the chain.
 			for _, tag := range parts[1:] {
-				if e := element.FindElement(tag); e == nil {
+				tagPath, err := etree.CompilePath(tag)
+				if err != nil {
+					return errors.Wrap(err, "parser: invalid xml element path")
+				}
+				if e := element.FindElementPath(tagPath); e == nil {
 					element = element.CreateElement(tag)
 				} else {
 					element = e
@@ -358,7 +366,7 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		}
 
 		// Iterate over the elements we found and update their values.
-		for _, element := range doc.FindElements(path) {
+		for _, element := range doc.FindElementsPath(compiledPath) {
 			if xmlValueMatchRegex.MatchString(value) {
 				k := xmlValueMatchRegex.ReplaceAllString(value, "$1")
 				v := xmlValueMatchRegex.ReplaceAllString(value, "$2")

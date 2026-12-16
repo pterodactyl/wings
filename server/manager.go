@@ -212,7 +212,8 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 		return nil, errors.New("server: configuration returned by the Panel is for a different server")
 	}
 
-	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), s.Config().Egg.FileDenylist)
+	scfg := s.cfg.snapshot()
+	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), scfg.Egg.FileDenylist)
 	if err != nil {
 		return nil, errors.WithStackIf(err)
 	}
@@ -222,14 +223,14 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 	// some modifications here, obviously.
 	settings := environment.Settings{
 		Mounts:      s.Mounts(),
-		Allocations: s.cfg.Allocations,
-		Limits:      s.cfg.Build,
-		Labels:      s.cfg.Labels,
+		Allocations: scfg.Allocations,
+		Limits:      scfg.Build,
+		Labels:      scfg.Labels,
 	}
 
 	envCfg := environment.NewConfiguration(settings, s.GetEnvironmentVariables())
 	meta := docker.Metadata{
-		Image: s.Config().Container.Image,
+		Image: scfg.Container.Image,
 	}
 
 	if env, err := docker.New(s.ID(), &meta, envCfg); err != nil {

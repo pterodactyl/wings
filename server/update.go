@@ -21,7 +21,7 @@ import (
 func (s *Server) SyncWithEnvironment() {
 	s.Log().Debug("syncing server settings with environment")
 
-	cfg := s.Config()
+	cfg := s.cfg.snapshot()
 
 	// Update the environment settings using the new information from this server.
 	s.Environment.Config().SetSettings(environment.Settings{
@@ -36,7 +36,9 @@ func (s *Server) SyncWithEnvironment() {
 	if e, ok := s.Environment.(*docker.Environment); ok {
 		s.Log().Debug("syncing stop configuration with configured docker environment")
 		e.SetImage(cfg.Container.Image)
-		e.SetStopConfiguration(s.ProcessConfiguration().Stop)
+		if pc := s.ProcessConfiguration(); pc != nil {
+			e.SetStopConfiguration(pc.Stop)
+		}
 	}
 
 	// If build limits are changed, environment variables also change. Plus, any modifications to

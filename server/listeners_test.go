@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/remote"
@@ -29,6 +31,10 @@ func (e *stateEnvironment) SetState(st string) {
 	e.states = append(e.states, st)
 }
 
+func (e *stateEnvironment) WaitForStop(context.Context, time.Duration, bool) error {
+	return nil
+}
+
 func TestConsoleOutputDoesNotChangeState(t *testing.T) {
 	for _, st := range []string{environment.ProcessStartingState, environment.ProcessRunningState} {
 		t.Run(st, func(t *testing.T) {
@@ -52,4 +58,31 @@ func TestConsoleOutputDoesNotChangeState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiskSpaceLimiterConcurrentResetAndTrigger(t *testing.T) {
+	s, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Environment = &stateEnvironment{state: environment.ProcessRunningState}
+	limiter := newDiskLimiter(s)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				limiter.Reset()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				limiter.Trigger()
+			}
+		}()
+	}
+	wg.Wait()
 }

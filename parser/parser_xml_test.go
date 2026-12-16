@@ -34,3 +34,30 @@ func TestNestedXMLOverDepthLimitIsNotRewritten(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, content, string(b))
 }
+
+func TestInvalidXMLMatchPathReturnsError(t *testing.T) {
+	for _, match := range []string{"a.b[", "a.b[]"} {
+		t.Run(match, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.xml")
+			require.NoError(t, os.WriteFile(path, []byte("<a/>"), 0o644))
+
+			var cf ConfigurationFile
+			raw, err := json.Marshal(map[string]any{
+				"file":   "config.xml",
+				"parser": "xml",
+				"replace": []map[string]any{
+					{"match": match, "replace_with": "value"},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &cf))
+			cf.configuration = []byte(`{}`)
+
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			require.NoError(t, err)
+			defer f.Close()
+
+			require.Error(t, cf.parseXmlFile(f))
+		})
+	}
+}
