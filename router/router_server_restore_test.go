@@ -2,6 +2,7 @@ package router
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -50,7 +50,7 @@ func TestRestoreOfMissingBackupKeepsFiles(t *testing.T) {
 	c.Params = gin.Params{{Key: "server", Value: uuid}, {Key: "backup", Value: backupID}}
 	c.Set("server", s)
 	c.Set("api_client", client)
-	c.Set("logger", log.WithField("test", t.Name()))
+	c.Set("logger", slog.With("test", t.Name()))
 
 	postServerRestoreBackup(c)
 
@@ -91,7 +91,7 @@ func TestConcurrentRestoreKeepsActiveRestoreState(t *testing.T) {
 	c.Params = gin.Params{{Key: "server", Value: uuid}, {Key: "backup", Value: backupID}}
 	c.Set("server", s)
 	c.Set("api_client", client)
-	c.Set("logger", log.WithField("test", t.Name()))
+	c.Set("logger", slog.With("test", t.Name()))
 
 	postServerRestoreBackup(c)
 

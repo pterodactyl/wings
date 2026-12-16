@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,7 +16,6 @@ import (
 	"github.com/pterodactyl/wings/internal/models"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/cenkalti/backoff/v5"
 
 	"github.com/pterodactyl/wings/system"
@@ -294,7 +294,7 @@ func (r *Response) Error() error {
 // Logs the request into the debug log with all of the important request bits.
 // The authorization key will be cleaned up before being output.
 func debugLogRequest(req *http.Request) {
-	if l, ok := log.Log.(*log.Logger); ok && l.Level != log.DebugLevel {
+	if !slog.Default().Enabled(req.Context(), slog.LevelDebug) {
 		return
 	}
 	headers := make(map[string][]string)
@@ -307,9 +307,9 @@ func debugLogRequest(req *http.Request) {
 		headers[k] = []string{"(redacted)"}
 	}
 
-	log.WithFields(log.Fields{
-		"method":   req.Method,
-		"endpoint": req.URL.String(),
-		"headers":  headers,
-	}).Debug("making request to external HTTP endpoint")
+	slog.Debug("making request to external HTTP endpoint",
+		"method", req.Method,
+		"endpoint", req.URL.String(),
+		"headers", headers,
+	)
 }

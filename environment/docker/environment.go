@@ -3,11 +3,11 @@ package docker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
@@ -86,8 +86,8 @@ func New(id string, m *Metadata, c *environment.Configuration) (*Environment, er
 	return e, nil
 }
 
-func (e *Environment) log() *log.Entry {
-	return log.WithField("environment", e.Type()).WithField("container_id", e.Id)
+func (e *Environment) log() *slog.Logger {
+	return slog.With("environment", e.Type(), "container_id", e.Id)
 }
 
 func (e *Environment) Type() string {

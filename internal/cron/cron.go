@@ -2,11 +2,11 @@ package cron
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/server"
@@ -43,7 +43,7 @@ func (r *Runner) StartAsync() {
 	}
 	r.started = true
 
-	l := log.WithField("subsystem", "cron")
+	l := slog.With("subsystem", "cron")
 	for _, job := range r.jobs {
 		job := job
 		r.wg.Add(1)
@@ -53,12 +53,12 @@ func (r *Runner) StartAsync() {
 			defer ticker.Stop()
 
 			run := func() {
-				l.WithField("cron", job.name).Debug("running periodic cron task")
+				l.Debug("running periodic cron task", "cron", job.name)
 				if err := job.fn(r.ctx); err != nil {
 					if errors.Is(err, ErrCronRunning) {
-						l.WithField("cron", job.name).Warn("cron process is already running, skipping...")
+						l.Warn("cron process is already running, skipping...", "cron", job.name)
 					} else {
-						l.WithField("cron", job.name).WithField("error", err).Error("cron process failed to execute")
+						l.Error("cron process failed to execute", "cron", job.name, "error", err)
 					}
 				}
 			}
@@ -109,7 +109,7 @@ func Scheduler(ctx context.Context, m *server.Manager) (*Runner, error) {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	log.WithField("subsystem", "cron").WithField("interval", interval).Info("configuring system crons")
+	slog.Info("configuring system crons", "subsystem", "cron", "interval", interval)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	return &Runner{

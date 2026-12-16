@@ -65,7 +65,7 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 	}
 
 	lockId, _ := uuid.NewUUID()
-	log := s.Log().WithField("lock_id", lockId.String()).WithField("action", action)
+	log := s.Log().With("lock_id", lockId.String(), "action", action)
 
 	cleanup := func() {
 		log.Info("releasing exclusive lock for power action")
@@ -77,7 +77,7 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 		wait = waitSeconds[0]
 	}
 
-	log.WithField("wait_seconds", wait).Debug("acquiring power action lock for instance")
+	log.Debug("acquiring power action lock for instance", "wait_seconds", wait)
 	// Only attempt to acquire a lock on the process if this is not a termination event. We want to
 	// just allow those events to pass right through for good reason. If a server is currently trying
 	// to process a power action but has gotten stuck you still should be able to pass through the

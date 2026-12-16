@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
 
@@ -159,10 +159,7 @@ func putServerRenameFiles(c *gin.Context) {
 				if err := fs.Rename(pf, pt); err != nil {
 					// Return nil if the error is an is not exists.
 					if errors.Is(err, os.ErrNotExist) {
-						s.Log().WithField("error", err).
-							WithField("from_path", pf).
-							WithField("to_path", pt).
-							Warn("failed to rename: source or target does not exist")
+						s.Log().Warn("failed to rename: source or target does not exist", "error", err, "from_path", pf, "to_path", pt)
 						return nil
 					}
 					return err
@@ -367,14 +364,14 @@ func postServerPullRemoteFile(c *gin.Context) {
 	})
 
 	download := func() error {
-		s.Log().WithField("download_id", dl.Identifier).WithField("url", u.String()).Info("starting pull of remote file to disk")
+		s.Log().Info("starting pull of remote file to disk", "download_id", dl.Identifier, "url", u.String())
 		if err := dl.Execute(); err != nil {
 			if !downloader.IsDownloadError(err) {
-				s.Log().WithField("download_id", dl.Identifier).WithField("error", err).Error("failed to pull remote file")
+				s.Log().Error("failed to pull remote file", "download_id", dl.Identifier, "error", err)
 			}
 			return err
 		}
-		s.Log().WithField("download_id", dl.Identifier).Info("completed pull of remote file")
+		s.Log().Info("completed pull of remote file", "download_id", dl.Identifier)
 		return nil
 	}
 
@@ -392,7 +389,7 @@ func postServerPullRemoteFile(c *gin.Context) {
 		if downloader.IsDownloadError(err) {
 			var message = "The URL or IP address provided could not be resolved to a valid destination."
 			if errors.Is(err, downloader.ErrDownloadFailed) {
-				s.Log().WithField("identifier", dl.Identifier).WithField("error", err).Warn("failed to download remote file")
+				s.Log().Warn("failed to download remote file", "identifier", dl.Identifier, "error", err)
 
 				message = "An error was encountered while trying to download this file. Please try again later."
 			}
@@ -514,12 +511,12 @@ func postServerDecompressFiles(c *gin.Context) {
 	}
 
 	s := middleware.ExtractServer(c)
-	lg := middleware.ExtractLogger(c).WithFields(log.Fields{"root_path": data.RootPath, "file": data.File})
+	lg := middleware.ExtractLogger(c).With("root_path", data.RootPath, "file", data.File)
 	lg.Debug("checking if space is available for file decompression")
 	err := s.Filesystem().SpaceAvailableForDecompression(c.Request.Context(), data.RootPath, data.File)
 	if err != nil {
 		if filesystem.IsErrorCode(err, filesystem.ErrCodeUnknownArchive) {
-			lg.WithField("error", err).Warn("failed to decompress file: unknown archive format")
+			lg.Warn("failed to decompress file: unknown archive format", "error", err)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The archive provided is in a format Wings does not understand."})
 			return
 		}
@@ -533,7 +530,7 @@ func postServerDecompressFiles(c *gin.Context) {
 		// much we specifically can do. They'll need to stop the running server process in order to overwrite
 		// a file like this.
 		if strings.Contains(err.Error(), "text file busy") {
-			lg.WithField("error", errors.WithStackIf(err)).Warn("failed to decompress file: text file busy")
+			lg.Warn("failed to decompress file: text file busy", "error", errors.WithStackIf(err))
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"error": "One or more files this archive is attempting to overwrite are currently in use by another process. Please try again.",
 			})
@@ -561,7 +558,7 @@ func postServerChmodFile(c *gin.Context) {
 	}
 
 	if err := c.BindJSON(&data); err != nil {
-		log.Debug(err.Error())
+		slog.Debug(err.Error())
 		return
 	}
 

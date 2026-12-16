@@ -47,10 +47,7 @@ func postServerTransfer(c *gin.Context) {
 
 	notifyPanelOfFailure := func() {
 		if err := manager.Client().SetTransferStatus(context.Background(), s.ID(), false); err != nil {
-			s.Log().WithField("subsystem", "transfer").
-				WithField("status", false).
-				WithError(err).
-				Error("failed to set transfer status")
+			s.Log().Error("failed to set transfer status", "subsystem", "transfer", "status", false, "error", err)
 		}
 
 		s.Events().Publish(server.TransferStatusEvent, "failure")
@@ -95,7 +92,7 @@ func postServerTransfer(c *gin.Context) {
 				return
 			}
 
-			trnsfr.Log().WithError(err).Error("failed to push archive to target")
+			trnsfr.Log().Error("failed to push archive to target", "error", err)
 			return
 		}
 

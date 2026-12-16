@@ -3,9 +3,9 @@ package router
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/pterodactyl/wings/router/tokens"
 
@@ -101,26 +101,26 @@ func postCreateServer(c *gin.Context) {
 	// to the Panel where a reinstall may take place.
 	go func(i *installer.Installer) {
 		if err := i.Server().CreateEnvironment(); err != nil {
-			i.Server().Log().WithField("error", err).Error("failed to create server environment during install process")
+			i.Server().Log().Error("failed to create server environment during install process", "error", err)
 			return
 		}
 
 		if err := i.Server().Install(); err != nil {
-			log.WithFields(log.Fields{"server": i.Server().ID(), "error": err}).Error("failed to run install process for server")
+			slog.Error("failed to run install process for server", "server", i.Server().ID(), "error", err)
 			return
 		}
 
 		if i.StartOnCompletion {
-			log.WithField("server_id", i.Server().ID()).Debug("starting server after successful installation")
+			slog.Debug("starting server after successful installation", "server_id", i.Server().ID())
 			if err := i.Server().HandlePowerAction(server.PowerActionStart, 30); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {
-					log.WithFields(log.Fields{"server_id": i.Server().ID(), "action": "start"}).Warn("could not acquire a lock while attempting to perform a power action")
+					slog.Warn("could not acquire a lock while attempting to perform a power action", "server_id", i.Server().ID(), "action", "start")
 				} else {
-					log.WithFields(log.Fields{"server_id": i.Server().ID(), "action": "start", "error": err}).Error("encountered error processing a server power action in the background")
+					slog.Error("encountered error processing a server power action in the background", "server_id", i.Server().ID(), "action", "start", "error", err)
 				}
 			}
 		} else {
-			log.WithField("server_id", i.Server().ID()).Debug("skipping automatic start after successful server installation")
+			slog.Debug("skipping automatic start after successful server installation", "server_id", i.Server().ID())
 		}
 	}(install)
 

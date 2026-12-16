@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	iofs "io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/klauspost/pgzip"
 
 	"github.com/pterodactyl/wings/config"
@@ -280,7 +280,7 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 		target, err = root.Readlink(fullPath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				log.WithField("name", fullPath).WithField("readlink_err", err.Error()).Warn("failed reading symlink for target path; skipping...")
+				slog.Warn("failed reading symlink for target path; skipping...", "name", fullPath, "readlink_err", err.Error())
 			}
 			return nil
 		}

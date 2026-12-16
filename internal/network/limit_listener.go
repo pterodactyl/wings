@@ -1,12 +1,12 @@
 package network
 
 import (
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/apex/log"
 	"golang.org/x/net/netutil"
 )
 
@@ -47,7 +47,7 @@ func (l *limitListener) warn() {
 	if (last != 0 && now-last < int64(limitWarnInterval)) || !l.lastWarn.CompareAndSwap(last, now) {
 		return
 	}
-	log.WithField("limit", l.limit).Warn(l.name + ": reached the maximum number of open connections, new connections will wait until others close (raise the open file limit for Wings to allow more)")
+	slog.Warn(l.name+": reached the maximum number of open connections, new connections will wait until others close (raise the open file limit for Wings to allow more)", "limit", l.limit)
 }
 
 type limitListenerConn struct {

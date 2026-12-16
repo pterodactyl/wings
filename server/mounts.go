@@ -9,7 +9,6 @@ import (
 	"syscall"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
@@ -38,7 +37,7 @@ func (s *Server) Mounts() []environment.Mount {
 
 	// Handle mounting a generated `/etc/passwd` if the feature is enabled.
 	if cfg.System.Passwd.Enable {
-		s.Log().WithFields(log.Fields{"source_path": cfg.System.Passwd.Directory}).Info("mouting generated /etc/{group,passwd} to workaround UID/GID issues")
+		s.Log().Info("mouting generated /etc/{group,passwd} to workaround UID/GID issues", "source_path", cfg.System.Passwd.Directory)
 		m = append(m, environment.Mount{
 			Source:   filepath.Join(cfg.System.Passwd.Directory, "group"),
 			Target:   "/etc/group",
@@ -84,12 +83,12 @@ func (s *Server) customMounts() []environment.Mount {
 	for _, a := range cfg.AllowedMounts {
 		resolved, err := resolveMountPath(a, cfg.System.User.Uid)
 		if err != nil {
-			s.Log().WithField("allowed_mount", a).WithField("error", err).Warn("ignoring allowed mount point")
+			s.Log().Warn("ignoring allowed mount point", "allowed_mount", a, "error", err)
 			continue
 		}
 		// Only allow the root directory if it was configured as the root directory.
 		if resolved == "/" && filepath.Clean(a) != "/" {
-			s.Log().WithField("allowed_mount", a).Warn("ignoring allowed mount point, it resolves to the root directory")
+			s.Log().Warn("ignoring allowed mount point, it resolves to the root directory", "allowed_mount", a)
 			continue
 		}
 		allowed = append(allowed, resolved)
@@ -99,16 +98,16 @@ func (s *Server) customMounts() []environment.Mount {
 		source := filepath.Clean(m.Source)
 		target := filepath.Clean(m.Target)
 
-		logger := s.Log().WithFields(log.Fields{
-			"source_path": source,
-			"target_path": target,
-			"read_only":   m.ReadOnly,
-		})
+		logger := s.Log().With(
+			"source_path", source,
+			"target_path", target,
+			"read_only", m.ReadOnly,
+		)
 
 		// The source is checked against the allowed mounts once it is resolved.
 		resolved, err := resolveMountPath(source, cfg.System.User.Uid)
 		if err != nil {
-			logger.WithField("error", err).Warn("skipping custom server mount")
+			logger.Warn("skipping custom server mount", "error", err)
 			s.publishSkippedMount(target)
 			continue
 		}

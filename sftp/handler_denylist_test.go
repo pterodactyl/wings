@@ -2,11 +2,11 @@ package sftp
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
 
 	"github.com/pterodactyl/wings/config"
@@ -47,7 +47,7 @@ func newDenylistHandler(t *testing.T) (*Handler, string) {
 		server:      srv,
 		fs:          fs,
 		permissions: []string{"*"},
-		logger:      log.WithField("test", t.Name()),
+		logger:      slog.With("test", t.Name()),
 		events:      &eventHandler{},
 	}, root
 }

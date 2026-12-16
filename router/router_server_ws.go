@@ -155,7 +155,7 @@ func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.
 		<-ctx.Done()
 		handler.Logger().Debug("closing connection to server websocket")
 		if err := handler.Connection.Close(); err != nil {
-			handler.Logger().WithError(err).Error("failed to close websocket connection")
+			handler.Logger().Error("failed to close websocket connection", "error", err)
 		}
 	}()
 
@@ -200,7 +200,7 @@ func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.
 				break
 			}
 			if ws.IsUnexpectedCloseError(err, expectedCloseCodes...) {
-				handler.Logger().WithField("error", err).Warn("error handling websocket message for server")
+				handler.Logger().Warn("error handling websocket message for server", "error", err)
 			}
 			break
 		}
@@ -232,7 +232,7 @@ func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.
 			// Close this connection if handling the message panics.
 			defer func() {
 				if r := recover(); r != nil {
-					handler.Logger().WithField("panic", r).Error("recovered from panic while handling websocket message")
+					handler.Logger().Error("recovered from panic while handling websocket message", "panic", r)
 					cancel()
 				}
 			}()

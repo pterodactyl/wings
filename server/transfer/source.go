@@ -137,7 +137,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 		t.SendMessage("Finished streaming archive to destination.")
 
 		if err := mp.Close(); err != nil {
-			t.Log().WithError(err).Error("error while closing multipart writer")
+			t.Log().Error("error while closing multipart writer", "error", err)
 		}
 		t.Log().Debug("closed multipart writer")
 	}()
@@ -171,7 +171,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 		_ = body.Close()
 		t.Log().Debug("stream completed")
 		if err2 != nil {
-			t.Log().WithError(err2).Debug("failed to send archive to destination")
+			t.Log().Debug("failed to send archive to destination", "error", err2)
 			return nil, fmt.Errorf("multipart error: %w", err2)
 		}
 		t.Log().Debug("received response from destination")

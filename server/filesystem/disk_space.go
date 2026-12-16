@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	iofs "io/fs"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -9,7 +10,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 )
 
 type SpaceCheckingOpts struct {
@@ -67,7 +67,7 @@ func (fs *Filesystem) HasSpaceErr(allowStaleValue bool) error {
 func (fs *Filesystem) HasSpaceAvailable(allowStaleValue bool) bool {
 	size, err := fs.DiskUsage(allowStaleValue)
 	if err != nil {
-		log.WithField("root", fs.Path()).WithField("error", err).Warn("failed to determine root fs directory size")
+		slog.Warn("failed to determine root fs directory size", "root", fs.Path(), "error", err)
 	}
 
 	// If space is 0 just return true, meaning unlimited.
@@ -104,7 +104,7 @@ func (fs *Filesystem) DiskUsage(allowStaleValue bool) (int64, error) {
 			go func(fs *Filesystem) {
 				defer fs.lookupInProgress.Store(false)
 				if _, err := fs.refreshDiskUsage(); err != nil {
-					log.WithField("root", fs.Path()).WithField("error", err).Warn("failed to update fs disk usage from within routine")
+					slog.Warn("failed to update fs disk usage from within routine", "root", fs.Path(), "error", err)
 				}
 			}(fs)
 		}

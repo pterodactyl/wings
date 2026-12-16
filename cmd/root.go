@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	log2 "log"
+	"log/slog"
 	"net"
 	"net/http"
 	_ "net/http/pprof" //nolint:gosec // only served on localhost with --pprof; nothing else uses http.DefaultServeMux
@@ -18,9 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/NYTimes/logrotate"
-	"github.com/apex/log"
-	"github.com/apex/log/handlers/multi"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/acme"
@@ -32,6 +30,7 @@ import (
 	"github.com/pterodactyl/wings/internal/cron"
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/network"
+	"github.com/pterodactyl/wings/loggers"
 	"github.com/pterodactyl/wings/loggers/cli"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/router"
@@ -95,40 +94,45 @@ func init() {
 	rootCommand.AddCommand(newDiagnosticsCommand())
 }
 
+func fatalLog(msg string, args ...any) {
+	slog.Error(msg, args...)
+	os.Exit(1)
+}
+
 func rootCmdRun(cmd *cobra.Command, _ []string) {
 	printLogo()
-	log.Debug("running in debug mode")
-	log.WithField("config_file", configPath).Info("loading configuration from file")
+	slog.Debug("running in debug mode")
+	slog.Info("loading configuration from file", "config_file", configPath)
 
 	ignoreCertErrors, _ := cmd.Flags().GetBool("ignore-certificate-errors")
 	if ignoreCertErrors {
-		log.Warn("running with --ignore-certificate-errors: TLS certificate host chains and name will not be verified")
+		slog.Warn("running with --ignore-certificate-errors: TLS certificate host chains and name will not be verified")
 	}
 
 	if err := config.ConfigureTimezone(); err != nil {
-		log.WithField("error", err).Fatal("failed to detect system timezone or use supplied configuration value")
+		fatalLog("failed to detect system timezone or use supplied configuration value", "error", err)
 		return
 	}
-	log.WithField("timezone", config.Get().System.Timezone).Info("configured wings with system timezone")
+	slog.Info("configured wings with system timezone", "timezone", config.Get().System.Timezone)
 	if err := config.ConfigureDirectories(); err != nil {
-		log.WithField("error", err).Fatal("failed to configure system directories for pterodactyl")
+		fatalLog("failed to configure system directories for pterodactyl", "error", err)
 		return
 	}
 	if err := config.EnsurePterodactylUser(); err != nil {
-		log.WithField("error", err).Fatal("failed to create pterodactyl system user")
+		fatalLog("failed to create pterodactyl system user", "error", err)
 		return
 	}
 	if err := config.ConfigurePasswd(); err != nil {
-		log.WithField("error", err).Fatal("failed to configure container passwd file")
+		fatalLog("failed to configure container passwd file", "error", err)
 		return
 	}
-	log.WithFields(log.Fields{
-		"username": config.Get().System.Username,
-		"uid":      config.Get().System.User.Uid,
-		"gid":      config.Get().System.User.Gid,
-	}).Info("configured system user successfully")
+	slog.Info("configured system user successfully",
+		"username", config.Get().System.Username,
+		"uid", config.Get().System.User.Uid,
+		"gid", config.Get().System.User.Gid,
+	)
 	if err := config.EnableLogRotation(); err != nil {
-		log.WithField("error", err).Fatal("failed to configure log rotation on the system")
+		fatalLog("failed to configure log rotation on the system", "error", err)
 		return
 	}
 
@@ -150,37 +154,37 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	)
 
 	if err := database.Initialize(); err != nil {
-		log.WithField("error", err).Fatal("failed to initialize database")
+		fatalLog("failed to initialize database", "error", err)
 		return
 	}
 
 	manager, err := server.NewManager(cmd.Context(), pclient)
 	if err != nil {
-		log.WithField("error", err).Fatal("failed to load server configurations")
+		fatalLog("failed to load server configurations", "error", err)
 		return
 	}
 
 	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
-		log.WithField("error", err).Fatal("failed to configure docker environment")
+		fatalLog("failed to configure docker environment", "error", err)
 		return
 	}
 
 	if err := config.WriteToDisk(config.Get()); err != nil {
 		if !errors.Is(err, syscall.EROFS) {
-			log.WithField("error", err).Error("failed to write configuration to disk")
+			slog.Error("failed to write configuration to disk", "error", err)
 		} else {
-			log.WithField("error", err).Debug("failed to write configuration to disk")
+			slog.Debug("failed to write configuration to disk", "error", err)
 		}
 	}
 
 	// Just for some nice log output.
 	for _, s := range manager.All() {
-		log.WithField("server", s.ID()).Info("finished loading configuration for server")
+		slog.Info("finished loading configuration for server", "server", s.ID())
 	}
 
 	states, err := manager.ReadStates()
 	if err != nil {
-		log.WithField("error", err).Error("failed to retrieve locally cached server states from disk, assuming all servers in offline state")
+		slog.Error("failed to retrieve locally cached server states from disk, assuming all servers in offline state", "error", err)
 	}
 
 	ticker := time.NewTicker(time.Minute)
@@ -192,7 +196,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			select {
 			case <-ticker.C:
 				if err := manager.PersistStates(); err != nil {
-					log.WithField("error", err).Warn("failed to persist server states to disk")
+					slog.Warn("failed to persist server states to disk", "error", err)
 				}
 			case <-cmd.Context().Done():
 				ticker.Stop()
@@ -236,7 +240,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			// end up waiting a long period of time for all the images to be re-pulled on Wings boot rather
 			// than when the server itself is started.
 			if err != nil && !cerrdefs.IsNotFound(err) {
-				s.Log().WithField("error", err).Error("error checking server environment status")
+				s.Log().Error("error checking server environment status", "error", err)
 			}
 
 			// Check if the server was previously running. If so, attempt to start the server now so that Wings
@@ -247,7 +251,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			// as a result will result in a slow boot.
 			if !r && (st == environment.ProcessRunningState || st == environment.ProcessStartingState) {
 				if err := s.HandlePowerAction(server.PowerActionStart); err != nil {
-					s.Log().WithField("error", err).Warn("failed to return server to running state")
+					s.Log().Warn("failed to return server to running state", "error", err)
 				}
 			} else if r || (!r && s.IsRunning()) {
 				// If the server is currently running on Docker, mark the process as being in that state.
@@ -260,7 +264,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 
 				s.Environment.SetState(environment.ProcessRunningState)
 				if err := s.Environment.Attach(ctx); err != nil {
-					s.Log().WithField("error", err).Warn("failed to attach to running server environment")
+					s.Log().Warn("failed to attach to running server environment", "error", err)
 				}
 			} else {
 				// At this point we've determined that the server should indeed be in an offline state, so we'll
@@ -272,7 +276,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			if state := s.Environment.State(); state == environment.ProcessStartingState || state == environment.ProcessRunningState {
 				s.Log().Debug("re-syncing server configuration for already running server")
 				if err := s.Sync(); err != nil {
-					s.Log().WithError(err).Error("failed to re-sync server configuration")
+					s.Log().Error("failed to re-sync server configuration", "error", err)
 				}
 			}
 			return nil
@@ -290,44 +294,44 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}()
 
 	if scheduler, err := cron.Scheduler(cmd.Context(), manager); err != nil {
-		log.WithField("error", err).Fatal("failed to initialize cron system")
+		fatalLog("failed to initialize cron system", "error", err)
 	} else {
-		log.WithField("subsystem", "cron").Info("starting cron processes")
+		slog.Info("starting cron processes", "subsystem", "cron")
 		scheduler.StartAsync()
 		defer scheduler.Stop()
 	}
 
 	httpConnections, sftpConnections := connectionLimits()
-	log.WithFields(log.Fields{"http": httpConnections, "sftp": sftpConnections}).Info("limiting the number of open connections, raise the open file limit for Wings to allow more")
+	slog.Info("limiting the number of open connections, raise the open file limit for Wings to allow more", "http", httpConnections, "sftp", sftpConnections)
 
 	go func() {
 		// Run the SFTP server.
 		srv := sftp.New(manager)
 		srv.MaxConnections = sftpConnections
 		if err := srv.Run(); err != nil {
-			log.WithError(err).Fatal("failed to initialize the sftp server")
+			fatalLog("failed to initialize the sftp server", "error", err)
 			return
 		}
 	}()
 
 	go func() {
-		log.Info("updating server states on Panel: marking installing/restoring servers as normal")
+		slog.Info("updating server states on Panel: marking installing/restoring servers as normal")
 		// Update all the servers on the Panel to be in a valid state if they're
 		// currently marked as installing/restoring now that Wings is restarted.
 		if err := pclient.ResetServersState(cmd.Context()); err != nil {
-			log.WithField("error", err).Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly")
+			slog.Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly", "error", err)
 		}
 	}()
 
 	sys := config.Get().System
 	// Ensure the archive directory exists.
 	if err := os.MkdirAll(sys.ArchiveDirectory, 0o700); err != nil {
-		log.WithField("error", err).Error("failed to create archive directory")
+		slog.Error("failed to create archive directory", "error", err)
 	}
 
 	// Ensure the backup directory exists.
 	if err := os.MkdirAll(sys.BackupDirectory, 0o700); err != nil {
-		log.WithField("error", err).Error("failed to create backup directory")
+		slog.Error("failed to create backup directory", "error", err)
 	}
 
 	autotls, _ := cmd.Flags().GetBool("auto-tls")
@@ -337,19 +341,19 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 
 	api := config.Get().Api
-	log.WithFields(log.Fields{
-		"use_ssl":      api.Ssl.Enabled,
-		"use_auto_tls": autotls,
-		"host_address": api.Host,
-		"host_port":    api.Port,
-	}).Info("configuring internal webserver")
+	slog.Info("configuring internal webserver",
+		"use_ssl", api.Ssl.Enabled,
+		"use_auto_tls", autotls,
+		"host_address", api.Host,
+		"host_port", api.Port,
+	)
 
 	// Create a new HTTP server instance to handle inbound requests from the Panel
 	// and external clients.
 	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient), config.DefaultTLSConfig.Clone())
 	listener, err := net.Listen("tcp", s.Addr)
 	if err != nil {
-		log.WithField("error", err).Fatal("failed to configure HTTP server")
+		fatalLog("failed to configure HTTP server", "error", err)
 	}
 	listener = network.LimitListener(listener, httpConnections, "http")
 
@@ -358,7 +362,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	// Wings next starts.
 	go func() {
 		<-cmd.Context().Done()
-		log.Info("received shutdown signal, shutting down")
+		slog.Info("received shutdown signal, shutting down")
 		shutdownServer(manager, s)
 	}()
 
@@ -388,7 +392,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			HostPolicy: autocert.HostWhitelist(tlshostname),
 		}
 
-		log.WithField("hostname", tlshostname).Info("webserver is now listening with auto-TLS enabled; certificates will be automatically generated by Let's Encrypt")
+		slog.Info("webserver is now listening with auto-TLS enabled; certificates will be automatically generated by Let's Encrypt", "hostname", tlshostname)
 
 		// Hook autocert into the main http server.
 		s.TLSConfig.GetCertificate = m.GetCertificate
@@ -397,12 +401,12 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		// Start the autocert server.
 		go func() {
 			if err := router.NewServer(":http", m.HTTPHandler(nil), nil).ListenAndServe(); err != nil {
-				log.WithError(err).Error("failed to serve autocert http server")
+				slog.Error("failed to serve autocert http server", "error", err)
 			}
 		}()
 		// Start the main http server with TLS using autocert.
 		if err := s.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.WithFields(log.Fields{"auto_tls": true, "tls_hostname": tlshostname, "error": err}).Fatal("failed to configure HTTP server using auto-tls")
+			fatalLog("failed to configure HTTP server using auto-tls", "auto_tls", true, "tls_hostname", tlshostname, "error", err)
 		}
 		return
 	}
@@ -411,13 +415,13 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	// config on the server and then serve it over normal HTTP.
 	if api.Ssl.Enabled {
 		if err := s.ServeTLS(listener, api.Ssl.CertificateFile, api.Ssl.KeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.WithFields(log.Fields{"auto_tls": false, "error": err}).Fatal("failed to configure HTTPS server")
+			fatalLog("failed to configure HTTPS server", "auto_tls", false, "error", err)
 		}
 		return
 	}
 	s.TLSConfig = nil
 	if err := s.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.WithField("error", err).Fatal("failed to configure HTTP server")
+		fatalLog("failed to configure HTTP server", "error", err)
 	}
 }
 
@@ -425,12 +429,12 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 // which returns from Serve so that Wings can exit.
 func shutdownServer(manager *server.Manager, srv *http.Server) {
 	if err := manager.PersistStates(); err != nil {
-		log.WithField("error", err).Warn("failed to persist server states to disk")
+		slog.Warn("failed to persist server states to disk", "error", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.WithField("error", err).Warn("failed to stop the HTTP server cleanly")
+		slog.Warn("failed to stop the HTTP server cleanly", "error", err)
 		_ = srv.Close()
 	}
 }
@@ -478,7 +482,7 @@ func initConfig() {
 	}
 }
 
-// Configures the global logger for Zap so that we can call it from any location
+// Configures the global logger so that we can call it from any location
 // in the code without having to pass around a logger instance.
 func initLogging() {
 	dir := config.Get().System.LogDirectory
@@ -486,16 +490,17 @@ func initLogging() {
 		log2.Fatalf("cmd/root: failed to create install directory path: %s", err)
 	}
 	p := filepath.Join(dir, "/wings.log")
-	w, err := logrotate.NewFile(p)
+	w, err := loggers.NewRotator(p)
 	if err != nil {
 		log2.Fatalf("cmd/root: failed to create wings log: %s", err)
 	}
-	log.SetLevel(log.InfoLevel)
+	level := slog.LevelInfo
 	if config.Get().Debug {
-		log.SetLevel(log.DebugLevel)
+		level = slog.LevelDebug
 	}
-	log.SetHandler(multi.New(cli.Default, cli.New(w, false)))
-	log.WithField("path", p).Info("writing log files to disk")
+	handler := slog.NewMultiHandler(cli.New(os.Stderr, level, true), cli.New(w, level, false))
+	slog.SetDefault(slog.New(handler))
+	slog.Info("writing log files to disk", "path", p)
 }
 
 // Prints the wings logo, nothing special here!

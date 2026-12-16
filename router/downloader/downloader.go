@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
@@ -51,7 +51,7 @@ func init() {
 		// cannot be resolved.
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
-			log.WithField("host", host).WithField("error", err).Debug("downloader: failed to resolve remote file host")
+			slog.Debug("downloader: failed to resolve remote file host", "host", host, "error", err)
 			return nil, errors.WithStack(ErrInvalidIPAddress)
 		}
 		for _, ip := range ips {
@@ -263,7 +263,7 @@ func (dl *Download) Execute() error {
 	if err := dl.server.Filesystem().IsIgnored(p); err != nil {
 		return err
 	}
-	dl.server.Log().WithField("path", p).Debug("writing remote file to disk")
+	dl.server.Log().Debug("writing remote file to disk", "path", p)
 
 	// Write the file while tracking the progress, Write will check that the
 	// size of the file won't exceed the disk limit.

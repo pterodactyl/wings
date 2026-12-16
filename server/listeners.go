@@ -7,8 +7,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/apex/log"
-
 	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 
@@ -49,7 +47,7 @@ func (dsl *diskSpaceLimiter) Trigger() {
 	once.Do(func() {
 		dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
 		if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
-			dsl.server.Log().WithField("error", err).Error("failed to stop server after exceeding space limit!")
+			dsl.server.Log().Error("failed to stop server after exceeding space limit!", "error", err)
 		}
 	})
 }
@@ -112,7 +110,7 @@ func (s *Server) StartEventListeners() {
 								Data  environment.Stats
 							}
 							if err := events.DecodeTo(v, &stats); err != nil {
-								s.Log().WithField("error", err).Warn("failed to decode server resource event")
+								s.Log().Warn("failed to decode server resource event", "error", err)
 								return
 							}
 							s.resources.UpdateStats(stats.Data)
@@ -180,10 +178,10 @@ func (s *Server) onConsoleOutput(data []byte) {
 				continue
 			}
 
-			s.Log().WithFields(log.Fields{
-				"match":   l.String(),
-				"against": strconv.QuoteToASCII(string(v)),
-			}).Debug("detected server in running state based on console line output")
+			s.Log().Debug("detected server in running state based on console line output",
+				"match", l.String(),
+				"against", strconv.QuoteToASCII(string(v)),
+			)
 
 			// If the specific line of output is one that would mark the server as started,
 			// set the server to that state. Only do this if the server is still starting

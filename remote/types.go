@@ -3,10 +3,9 @@ package remote
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"regexp"
 	"strings"
-
-	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/parser"
 )
@@ -130,7 +129,7 @@ func (olm *OutputLineMatcher) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			// Match the expression as plain text instead, rather than never
 			// matching, which would leave the server starting forever.
-			log.WithField("error", err).WithField("raw", string(olm.raw)).Warn("failed to compile output line marked as being regex, matching it as text")
+			slog.Warn("failed to compile output line marked as being regex, matching it as text", "error", err, "raw", string(olm.raw))
 			olm.literal = []byte(pattern)
 		}
 		olm.reg = r

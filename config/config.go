@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/user"
@@ -18,7 +19,6 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/acobaugh/osrelease"
-	"github.com/apex/log"
 	"github.com/creasty/defaults"
 	"go.yaml.in/yaml/v3"
 
@@ -598,7 +598,7 @@ func EnsurePterodactylUser() error {
 	}
 
 	if _config.System.User.Rootless.Enabled {
-		log.Info("rootless mode is enabled, skipping user creation...")
+		slog.Info("rootless mode is enabled, skipping user creation...")
 		u, err := user.Current()
 		if err != nil {
 			return err
@@ -609,7 +609,7 @@ func EnsurePterodactylUser() error {
 		return nil
 	}
 
-	log.WithField("username", _config.System.Username).Info("checking for pterodactyl system user")
+	slog.Info("checking for pterodactyl system user", "username", _config.System.Username)
 	u, err := user.Lookup(_config.System.Username)
 	// If an error is returned but it isn't the unknown user error just abort
 	// the process entirely. If we did find a user, return it immediately.
@@ -721,7 +721,7 @@ func FromFile(path string) error {
 // This function IS NOT thread-safe.
 func ConfigureDirectories() error {
 	root := _config.System.RootDirectory
-	log.WithField("path", root).Debug("ensuring root data directory exists")
+	slog.Debug("ensuring root data directory exists", "path", root)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -742,35 +742,35 @@ func ConfigureDirectories() error {
 		_config.System.Data = d
 	}
 
-	log.WithField("path", _config.System.Data).Debug("ensuring server data directory exists")
+	slog.Debug("ensuring server data directory exists", "path", _config.System.Data)
 	if err := os.MkdirAll(_config.System.Data, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.TmpDirectory).Debug("ensuring temporary data directory exists")
+	slog.Debug("ensuring temporary data directory exists", "path", _config.System.TmpDirectory)
 	if err := os.MkdirAll(_config.System.TmpDirectory, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.ArchiveDirectory).Debug("ensuring archive data directory exists")
+	slog.Debug("ensuring archive data directory exists", "path", _config.System.ArchiveDirectory)
 	if err := os.MkdirAll(_config.System.ArchiveDirectory, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.BackupDirectory).Debug("ensuring backup data directory exists")
+	slog.Debug("ensuring backup data directory exists", "path", _config.System.BackupDirectory)
 	if err := os.MkdirAll(_config.System.BackupDirectory, 0o700); err != nil {
 		return err
 	}
 
 	if _config.System.Passwd.Enable {
-		log.WithField("path", _config.System.Passwd.Directory).Debug("ensuring passwd directory exists")
+		slog.Debug("ensuring passwd directory exists", "path", _config.System.Passwd.Directory)
 		if err := os.MkdirAll(_config.System.Passwd.Directory, 0o755); err != nil { //nolint:gosec // files in here are mounted into containers
 			return err
 		}
 	}
 
 	if _config.System.MachineID.Enable {
-		log.WithField("path", _config.System.MachineID.Directory).Debug("ensuring machine-id directory exists")
+		slog.Debug("ensuring machine-id directory exists", "path", _config.System.MachineID.Directory)
 		if err := os.MkdirAll(_config.System.MachineID.Directory, 0o755); err != nil { //nolint:gosec // files in here are mounted into containers
 			return err
 		}
@@ -787,7 +787,7 @@ func ConfigureDirectories() error {
 // This function IS NOT thread-safe.
 func EnableLogRotation() error {
 	if !_config.System.EnableLogRotate {
-		log.Info("skipping log rotate configuration, disabled in wings config file")
+		slog.Info("skipping log rotate configuration, disabled in wings config file")
 		return nil
 	}
 
@@ -804,7 +804,7 @@ func EnableLogRotation() error {
 		}
 		return err
 	}
-	log.Info("no log rotation configuration found: adding file now")
+	slog.Info("no log rotation configuration found: adding file now")
 
 	t, err := template.New("logrotate").Parse(`{{.LogDirectory}}/wings.log {
     size 10M
@@ -860,14 +860,14 @@ func ConfigureTimezone() error {
 			// fall through to UTC to get Wings booted at least.
 			out, err := exec.CommandContext(ctx, "timedatectl").Output()
 			if err != nil {
-				log.WithField("error", err).Warn("failed to execute \"timedatectl\" to determine system timezone, falling back to UTC")
+				slog.Warn("failed to execute \"timedatectl\" to determine system timezone, falling back to UTC", "error", err)
 				return nil
 			}
 
 			r := regexp.MustCompile(`Time zone: ([\w/]+)`)
 			matches := r.FindSubmatch(out)
 			if len(matches) != 2 || string(matches[1]) == "" {
-				log.Warn("failed to parse timezone from \"timedatectl\" output, falling back to UTC")
+				slog.Warn("failed to parse timezone from \"timedatectl\" output, falling back to UTC")
 				return nil
 			}
 			_config.System.Timezone = string(matches[1])

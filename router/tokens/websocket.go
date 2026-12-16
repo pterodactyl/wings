@@ -1,12 +1,13 @@
 package tokens
 
 import (
+	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/apex/log"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -67,7 +68,7 @@ func sweepDenylists(now time.Time) {
 //
 // deprecated: prefer the use of DenyForServer
 func DenyJTI(jti string) {
-	log.WithField("jti", jti).Debugf("adding \"%s\" to JTI denylist", jti)
+	slog.Debug(fmt.Sprintf("adding \"%s\" to JTI denylist", jti), "jti", jti)
 
 	now := time.Now()
 	denylist.Store(jti, now)
@@ -77,7 +78,7 @@ func DenyJTI(jti string) {
 // DenyForServer adds a user UUID to the denylist marking any existing JWTs issued
 // to the user as being invalid. This is associated with the user.
 func DenyForServer(s string, u string) {
-	log.WithField("user_uuid", u).WithField("server_uuid", s).Debugf("denying all JWTs created at or before current time for user \"%s\"", u)
+	slog.Debug(fmt.Sprintf("denying all JWTs created at or before current time for user \"%s\"", u), "user_uuid", u, "server_uuid", s)
 
 	now := time.Now()
 	userDenylist.Store(strings.Join([]string{s, u}, ":"), now)

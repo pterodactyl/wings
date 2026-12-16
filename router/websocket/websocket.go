@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -144,10 +144,12 @@ func (h *Handler) OnAuthenticated(fn func() error) {
 	h.onAuthenticated = fn
 }
 
-func (h *Handler) Logger() *log.Entry {
-	return log.WithField("subsystem", "websocket").
-		WithField("connection", h.Uuid().String()).
-		WithField("server", h.server.ID())
+func (h *Handler) Logger() *slog.Logger {
+	return slog.With(
+		"subsystem", "websocket",
+		"connection", h.Uuid().String(),
+		"server", h.server.ID(),
+	)
 }
 
 func (h *Handler) SendJson(v Message) error {
@@ -190,9 +192,7 @@ func (h *Handler) SendJson(v Message) error {
 		// the logs for us to look into later.
 		if errors.Is(err, websocket.ErrCloseSent) {
 			if h.server != nil {
-				h.server.Log().WithField("subsystem", "websocket").
-					WithField("event", v.Event).
-					Warn("failed to send event to websocket: close already sent")
+				h.server.Log().Warn("failed to send event to websocket: close already sent", "subsystem", "websocket", "event", v.Event)
 			}
 			return nil
 		}
@@ -286,8 +286,7 @@ func (h *Handler) SendErrorJson(msg Message, err error, shouldLog ...bool) error
 	wsm.Args = []string{m}
 
 	if !isJWTError && (len(shouldLog) == 0 || (len(shouldLog) == 1 && shouldLog[0])) {
-		h.server.Log().WithFields(log.Fields{"event": msg.Event, "error_identifier": u.String(), "error": err}).
-			Errorf("error processing websocket event \"%s\"", msg.Event)
+		h.server.Log().Error(fmt.Sprintf("error processing websocket event \"%s\"", msg.Event), "event", msg.Event, "error_identifier", u.String(), "error", err)
 	}
 
 	return h.unsafeSendJson(wsm)

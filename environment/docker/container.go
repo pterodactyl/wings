@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -96,7 +96,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 		go func() {
 			if err := e.pollResources(pollCtx); err != nil {
 				if !errors.Is(err, context.Canceled) {
-					e.log().WithField("error", err).Error("error during environment resource polling")
+					e.log().Error("error during environment resource polling", "error", err)
 				} else {
 					e.log().Warn("stopping server resource polling: context canceled")
 				}
@@ -110,7 +110,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 				e.logCallback(v)
 			}
 		}); err != nil && !errors.Is(err, io.EOF) {
-			log.WithField("error", err).WithField("container_id", e.Id).Warn("error processing scanner line in console output")
+			slog.Warn("error processing scanner line in console output", "error", err, "container_id", e.Id)
 			return
 		}
 	}()
@@ -151,7 +151,7 @@ func (e *Environment) reattach() bool {
 		if c, ierr := e.ContainerInspect(ctx); ierr == nil && c.State != nil && !c.State.Running {
 			return false
 		}
-		e.log().WithField("error", err).Error("failed to attach to running container")
+		e.log().Error("failed to attach to running container", "error", err)
 	}
 
 	e.log().Error("unable to stay attached to running container, terminating it")
@@ -160,7 +160,7 @@ func (e *Environment) reattach() bool {
 	tctx, tcancel := context.WithTimeout(context.Background(), time.Second*30)
 	defer tcancel()
 	if err := e.Terminate(tctx, "SIGKILL"); err != nil {
-		e.log().WithField("error", err).Error("failed to terminate container")
+		e.log().Error("failed to terminate container", "error", err)
 	}
 	return true
 }
@@ -522,7 +522,7 @@ func (e *Environment) ensureImageExists(img string) error {
 
 	registry, registryAuth := config.Get().Docker.RegistryCredentialsForImage(img)
 	if registryAuth != nil {
-		log.WithField("registry", registry).Debug("using authentication for registry")
+		slog.Debug("using authentication for registry", "registry", registry)
 	}
 
 	// Get the ImagePullOptions.
@@ -530,7 +530,7 @@ func (e *Environment) ensureImageExists(img string) error {
 	if registryAuth != nil {
 		b64, err := registryAuth.Base64()
 		if err != nil {
-			log.WithError(err).Error("failed to get registry auth credentials")
+			slog.Error("failed to get registry auth credentials", "error", err)
 		}
 
 		// b64 is a string so if there is an error it will just be empty, not nil.
@@ -552,11 +552,11 @@ func (e *Environment) ensureImageExists(img string) error {
 					continue
 				}
 
-				log.WithFields(log.Fields{
-					"image":        img,
-					"container_id": e.Id,
-					"err":          err.Error(),
-				}).Warn("unable to pull requested image from remote source, however the image exists locally")
+				slog.Warn("unable to pull requested image from remote source, however the image exists locally",
+					"image", img,
+					"container_id", e.Id,
+					"err", err.Error(),
+				)
 
 				// Okay, we found a matching container image, in that case just go ahead and return
 				// from this function, since there is nothing else we need to do here.
@@ -568,7 +568,7 @@ func (e *Environment) ensureImageExists(img string) error {
 	}
 	defer out.Close()
 
-	log.WithField("image", img).Debug("pulling docker image... this could take a bit of time")
+	slog.Debug("pulling docker image... this could take a bit of time", "image", img)
 
 	// I'm not sure what the best approach here is, but this will block execution until the image
 	// is done being pulled, which is what we need.
@@ -587,7 +587,7 @@ func (e *Environment) ensureImageExists(img string) error {
 		return err
 	}
 
-	log.WithField("image", img).Debug("completed docker image pull")
+	slog.Debug("completed docker image pull", "image", img)
 
 	return nil
 }

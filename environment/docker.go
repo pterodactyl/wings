@@ -2,13 +2,13 @@ package environment
 
 import (
 	"context"
+	"log/slog"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -45,7 +45,7 @@ func ConfigureDocker(ctx context.Context) error {
 			return err
 		}
 
-		log.Info("creating missing pterodactyl0 interface, this could take a few seconds...")
+		slog.Info("creating missing pterodactyl0 interface, this could take a few seconds...")
 		if err := createDockerNetwork(ctx, cli); err != nil {
 			return err
 		}

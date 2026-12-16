@@ -49,7 +49,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 
 	uptime, err := e.Uptime(ctx)
 	if err != nil {
-		e.log().WithField("error", err).Warn("failed to calculate container uptime")
+		e.log().Warn("failed to calculate container uptime", "error", err)
 	}
 
 	dec := json.NewDecoder(stats.Body)
@@ -61,7 +61,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 			var v container.StatsResponse
 			if err := dec.Decode(&v); err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-					e.log().WithField("error", err).Warn("error while processing Docker stats output for container")
+					e.log().Warn("error while processing Docker stats output for container", "error", err)
 				} else {
 					e.log().Debug("io.EOF encountered during stats decode, stopping polling...")
 				}

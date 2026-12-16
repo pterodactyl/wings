@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	stderrors "errors"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -74,9 +74,9 @@ func postServerBackup(c *gin.Context) {
 		"request_id": c.GetString("request_id"),
 	})
 
-	go func(b backup.BackupInterface, s *server.Server, logger *log.Entry) {
+	go func(b backup.BackupInterface, s *server.Server, logger *slog.Logger) {
 		if err := s.Backup(b); err != nil {
-			logger.WithField("error", errors.WithStackIf(err)).Error("router: failed to generate server backup")
+			logger.Error("router: failed to generate server backup", "error", errors.WithStackIf(err))
 		}
 	}(adapter, s, logger)
 
@@ -146,10 +146,10 @@ func postServerRestoreBackup(c *gin.Context) {
 			middleware.CaptureAndAbort(c, err)
 			return
 		}
-		go func(s *server.Server, b backup.BackupInterface, logger *log.Entry) {
+		go func(s *server.Server, b backup.BackupInterface, logger *slog.Logger) {
 			logger.Info("starting restoration process for server backup using local driver")
 			if err := s.RestoreBackup(b, nil, data.TruncateDirectory); err != nil {
-				logger.WithField("error", err).Error("failed to restore local backup to server")
+				logger.Error("failed to restore local backup to server", "error", err)
 			}
 			s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from local backup.")
 			s.Events().Publish(server.BackupRestoreCompletedEvent, "")
@@ -200,10 +200,10 @@ func postServerRestoreBackup(c *gin.Context) {
 		return
 	}
 
-	go func(s *server.Server, uuid string, logger *log.Entry) {
+	go func(s *server.Server, uuid string, logger *slog.Logger) {
 		logger.Info("starting restoration process for server backup using S3 driver")
 		if err := s.RestoreBackup(backup.NewS3(client, uuid, ""), res.Body, data.TruncateDirectory); err != nil {
-			logger.WithField("error", errors.WithStack(err)).Error("failed to restore remote S3 backup to server")
+			logger.Error("failed to restore remote S3 backup to server", "error", errors.WithStack(err))
 		}
 		s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from S3 backup.")
 		s.Events().Publish(server.BackupRestoreCompletedEvent, "")

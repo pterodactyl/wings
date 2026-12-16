@@ -7,7 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apex/log"
-	"github.com/apex/log/handlers/memory"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -193,11 +191,10 @@ func signTransferTestToken(t *testing.T, subject string) string {
 func TestTransferChecksumMismatchRemovesExtractedFiles(t *testing.T) {
 	h := newTransferHarness(t, &transferTestPanel{})
 
-	handler := memory.New()
-	logger := log.Log.(*log.Logger)
-	prevHandler := logger.Handler
-	logger.Handler = handler
-	t.Cleanup(func() { logger.Handler = prevHandler })
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 	archive := buildTransferTestArchive(t, map[string]string{"received.txt": "data"})
 	body, contentType := transferTestMultipart(t, archive, strings.Repeat("0", 64))
@@ -205,14 +202,7 @@ func TestTransferChecksumMismatchRemovesExtractedFiles(t *testing.T) {
 	w := h.postTransfer(body, contentType, signTransferTestToken(t, transferTestUUID))
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 
-	sawChecksumMismatch := false
-	for _, entry := range handler.Entries {
-		if errField, ok := entry.Fields["error"]; ok && strings.Contains(fmt.Sprint(errField), "checksums don't match") {
-			sawChecksumMismatch = true
-			break
-		}
-	}
-	require.True(t, sawChecksumMismatch, "expected transfer to fail specifically on checksum mismatch")
+	require.Contains(t, logBuf.String(), "checksums don't match", "expected transfer to fail specifically on checksum mismatch")
 
 	_, err := os.Stat(filepath.Join(config.Get().System.Data, transferTestUUID, "received.txt"))
 	assert.True(t, os.IsNotExist(err), "a file from a failed receive is still on disk")

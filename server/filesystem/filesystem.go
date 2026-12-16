@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gabriel-vasile/mimetype"
 	ignore "github.com/sabhiram/go-gitignore"
 
@@ -118,7 +118,7 @@ func (fs *Filesystem) openRootChecked(force bool) (*os.Root, error) {
 	fs.replaced = append(fs.replaced, r)
 	fs.root.Store(nr)
 	fs.checked.Store(now)
-	log.WithField("path", fs.rootPath).Info("server/filesystem: server folder was replaced, opened the new one")
+	slog.Info("server/filesystem: server folder was replaced, opened the new one", "path", fs.rootPath)
 	return nr, nil
 }
 
@@ -992,7 +992,7 @@ func (fs *Filesystem) ListDirectory(p string) ([]Stat, error) {
 				if fst, serr := f.Stat(); serr == nil && fst.Mode().IsRegular() {
 					m, err = mimetype.DetectReader(f)
 					if err != nil {
-						log.Error(err.Error())
+						slog.Error(err.Error())
 					}
 				}
 				_ = f.Close()

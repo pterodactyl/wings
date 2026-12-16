@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"log/slog"
 	"reflect"
 	"strconv"
 	"strings"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/beevik/etree"
 	"github.com/magiconair/properties"
 	"github.com/pelletier/go-toml/v2"
@@ -207,7 +207,7 @@ func (f *ConfigurationFile) UnmarshalJSON(data []byte) error {
 	}
 
 	if err := json.Unmarshal(*m["replace"], &f.Replace); err != nil {
-		log.WithField("file", f.FileName).WithField("error", err).Warn("failed to unmarshal configuration file replacement")
+		slog.Warn("failed to unmarshal configuration file replacement", "file", f.FileName, "error", err)
 
 		f.Replace = []ConfigurationFileReplacement{}
 	}

@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/config"
@@ -162,7 +162,7 @@ func newBackupRestoreContext(t *testing.T, client backupTestRemoteClient, backup
 
 	c.Set("server", s)
 	c.Set("api_client", client)
-	c.Set("logger", log.WithField("test", t.Name()))
+	c.Set("logger", slog.With("test", t.Name()))
 
 	return c, w, s
 }

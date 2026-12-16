@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,7 +13,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/config"
@@ -251,7 +252,7 @@ func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationRespons
 // initializeFromRemoteSource iterates over a given directory and loads all
 // the servers listed before returning them to the calling function.
 func (m *Manager) init(ctx context.Context) error {
-	log.Info("fetching list of servers from API")
+	slog.Info("fetching list of servers from API")
 	servers, err := m.client.GetServers(ctx, config.Get().RemoteQuery.BootServersPerPage)
 	if err != nil {
 		if !remote.IsRequestError(err) {
@@ -261,11 +262,11 @@ func (m *Manager) init(ctx context.Context) error {
 	}
 
 	start := time.Now()
-	log.WithField("total_configs", len(servers)).Info("processing servers returned by the API")
+	slog.Info("processing servers returned by the API", "total_configs", len(servers))
 
 	var g errgroup.Group
 	g.SetLimit(runtime.NumCPU())
-	log.Debugf("using %d concurrent workers to instantiate server instances", runtime.NumCPU())
+	slog.Debug(fmt.Sprintf("using %d concurrent workers to instantiate server instances", runtime.NumCPU()))
 	for _, data := range servers {
 		data := data
 		g.Go(func() error {
@@ -275,19 +276,19 @@ func (m *Manager) init(ctx context.Context) error {
 			d := remote.ServerConfigurationResponse{
 				Settings: data.Settings,
 			}
-			log.WithField("server", data.Uuid).Info("creating new server object from API response")
+			slog.Info("creating new server object from API response", "server", data.Uuid)
 			if err := json.Unmarshal(data.ProcessConfiguration, &d.ProcessConfiguration); err != nil {
-				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to parse server configuration from API response, skipping...")
+				slog.Error("failed to parse server configuration from API response, skipping...", "server", data.Uuid, "error", err)
 				return nil
 			}
 			s, err := m.InitServer(data.Uuid, d)
 			if err != nil {
-				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to load server, skipping...")
+				slog.Error("failed to load server, skipping...", "server", data.Uuid, "error", err)
 				return nil
 			}
 			if !m.AddIfMissing(s) {
 				s.CleanupForDestroy()
-				log.WithField("server", data.Uuid).Error("server was returned by the API more than once, skipping...")
+				slog.Error("server was returned by the API more than once, skipping...", "server", data.Uuid)
 			}
 			return nil
 		})
@@ -298,7 +299,7 @@ func (m *Manager) init(ctx context.Context) error {
 	_ = g.Wait()
 
 	diff := time.Since(start)
-	log.WithField("duration", diff.String()).Info("finished processing server configurations")
+	slog.Info("finished processing server configurations", "duration", diff.String())
 
 	return nil
 }

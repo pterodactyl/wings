@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
@@ -187,7 +187,7 @@ func TestOpenedFileHandlesAreLimitedPerSession(t *testing.T) {
 		fs:          fsys,
 		permissions: []string{"*"},
 		events:      &eventHandler{},
-		logger:      log.WithField("subsystem", "sftp"),
+		logger:      slog.With("subsystem", "sftp"),
 	}
 
 	var handles []io.Closer
@@ -351,7 +351,7 @@ func TestDirectoryHandlesAreLimitedPerSession(t *testing.T) {
 		fs:          fsys,
 		permissions: []string{"*"},
 		events:      &eventHandler{},
-		logger:      log.WithField("subsystem", "sftp"),
+		logger:      slog.With("subsystem", "sftp"),
 	}
 
 	var handles []io.Closer

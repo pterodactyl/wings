@@ -74,7 +74,7 @@ func (b *LocalBackup) Generate(ctx context.Context, fsys *filesystem.Filesystem,
 		Ignore:     ignore,
 	}
 
-	b.log().WithField("path", b.Path()).Info("creating backup for server")
+	b.log().Info("creating backup for server", "path", b.Path())
 	if err := a.Create(ctx, b.Path()); err != nil {
 		_ = os.Remove(b.Path())
 		return nil, err

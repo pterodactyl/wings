@@ -4,12 +4,12 @@ import (
 	"archive/tar"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/pterodactyl/wings/environment"
@@ -23,10 +23,7 @@ import (
 func (s *Server) notifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, successful bool) error {
 	if err := s.client.SetBackupStatus(s.Context(), uuid, ad.ToRequest(successful)); err != nil {
 		if !remote.IsRequestError(err) {
-			s.Log().WithFields(log.Fields{
-				"backup": uuid,
-				"error":  err,
-			}).Error("failed to notify panel of backup status due to wings error")
+			s.Log().Error("failed to notify panel of backup status due to wings error", "backup", uuid, "error", err)
 			return err
 		}
 
@@ -80,7 +77,7 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 	ignored := b.Ignored()
 	if b.Ignored() == "" {
 		if i, err := s.getServerwideIgnoredFiles(); err != nil {
-			log.WithField("server", s.ID()).WithField("error", err).Warn("failed to get server-wide ignored files")
+			slog.Warn("failed to get server-wide ignored files", "server", s.ID(), "error", err)
 		} else {
 			ignored = i
 		}
@@ -89,12 +86,9 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 	ad, err := b.Generate(s.Context(), s.Filesystem(), ignored)
 	if err != nil {
 		if err := s.notifyPanelOfBackup(b.Identifier(), &backup.ArchiveDetails{}, false); err != nil {
-			s.Log().WithFields(log.Fields{
-				"backup": b.Identifier(),
-				"error":  err,
-			}).Warn("failed to notify panel of failed backup state")
+			s.Log().Warn("failed to notify panel of failed backup state", "backup", b.Identifier(), "error", err)
 		} else {
-			s.Log().WithField("backup", b.Identifier()).Info("notified panel of failed backup state")
+			s.Log().Info("notified panel of failed backup state", "backup", b.Identifier())
 		}
 
 		s.Events().Publish(BackupCompletedEvent+":"+b.Identifier(), map[string]interface{}{
@@ -113,10 +107,10 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 	if notifyError := s.notifyPanelOfBackup(b.Identifier(), ad, true); notifyError != nil {
 		_ = b.Remove()
 
-		s.Log().WithField("error", notifyError).Info("failed to notify panel of successful backup state")
+		s.Log().Info("failed to notify panel of successful backup state", "error", notifyError)
 		return notifyError
 	} else {
-		s.Log().WithField("backup", b.Identifier()).Info("notified panel of successful backup state")
+		s.Log().Info("notified panel of successful backup state", "backup", b.Identifier())
 	}
 
 	// Emit an event over the socket so we can update the backup in realtime on
@@ -149,7 +143,7 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser, t
 	// the Panel is informed of the restoration status of this backup.
 	defer func() {
 		if rerr := s.client.SendRestorationStatus(s.Context(), b.Identifier(), err == nil); rerr != nil {
-			s.Log().WithField("error", rerr).WithField("backup", b.Identifier()).Error("failed to notify Panel of backup restoration status")
+			s.Log().Error("failed to notify Panel of backup restoration status", "error", rerr, "backup", b.Identifier())
 		}
 	}()
 

@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
-	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
 
 	"github.com/pterodactyl/wings/config"
@@ -228,7 +228,7 @@ func TestHandlerRejectsMalformedSetstatAttributes(t *testing.T) {
 	h := &Handler{
 		server:      srv,
 		permissions: []string{PermissionFileUpdate},
-		logger:      log.WithField("test", t.Name()),
+		logger:      slog.With("test", t.Name()),
 	}
 
 	// SSH_FX_BAD_MESSAGE = 5
@@ -279,7 +279,7 @@ func TestSetstatMode(t *testing.T) {
 				server:      srv,
 				fs:          fsys,
 				permissions: []string{PermissionFileUpdate},
-				logger:      log.WithField("test", t.Name()),
+				logger:      slog.With("test", t.Name()),
 			}
 
 			attrs := make([]byte, 4)
@@ -326,7 +326,7 @@ func TestSetstatAcmodtimePreservesFileAndDirectoryMode(t *testing.T) {
 		server:      srv,
 		fs:          fsys,
 		permissions: []string{PermissionFileUpdate},
-		logger:      log.WithField("test", t.Name()),
+		logger:      slog.With("test", t.Name()),
 	}
 
 	for _, tc := range []struct {
@@ -375,7 +375,7 @@ func newTestSFTPHandler(t *testing.T, diskLimit int64, ro bool, perms ...string)
 		fs:          fsys,
 		events:      &eventHandler{server: srv.ID(), user: "user-1", ip: "127.0.0.1"},
 		permissions: perms,
-		logger:      log.WithField("test", t.Name()),
+		logger:      slog.With("test", t.Name()),
 		ro:          ro,
 	}
 	return h, srv, root

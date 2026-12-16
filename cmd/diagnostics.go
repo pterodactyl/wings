@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apex/log"
 	dockersystem "github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
 	"github.com/spf13/cobra"
@@ -47,7 +47,7 @@ func newDiagnosticsCommand() *cobra.Command {
 		Short: "Collect and report information about this Wings instance to assist in debugging.",
 		PreRun: func(cmd *cobra.Command, args []string) {
 			initConfig()
-			log.SetHandler(cli.Default)
+			slog.SetDefault(slog.New(cli.Default))
 		},
 		Run: diagnosticsCmdRun,
 	}

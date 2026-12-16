@@ -2,11 +2,11 @@ package environment
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strconv"
 
-	"github.com/apex/log"
 	"github.com/moby/moby/api/types/container"
 
 	"github.com/pterodactyl/wings/config"
@@ -190,7 +190,7 @@ func (v Variables) Get(key string) string {
 
 	// TODO: I think we can add a check for val == nil and return an empty string for those
 	//  and this warning should theoretically never happen?
-	log.Warn(fmt.Sprintf("failed to marshal environment variable \"%s\" of type %+v into string", key, val))
+	slog.Warn(fmt.Sprintf("failed to marshal environment variable \"%s\" of type %+v into string", key, val))
 
 	return ""
 }

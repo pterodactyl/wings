@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path"
 	"strconv"
@@ -9,7 +10,6 @@ import (
 	"sync"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"
@@ -62,15 +62,15 @@ func resolveCgroupCpuFile(procCgroup string, v2 bool) (string, error) {
 // writeCpuBurst writes a burst value in microseconds into the cpu cgroup of the
 // given process. This is expected to fail on kernels older than 5.14 or when the
 // cgroup hierarchy is not writable by Wings, so failures are only logged.
-func writeCpuBurst(l *log.Entry, pid int, burst int64) {
+func writeCpuBurst(l *slog.Logger, pid int, burst int64) {
 	if pid <= 0 {
 		return
 	}
 	if err := writeBurstFile(pid, burst); err != nil {
-		logBurstFailure(l.WithField("error", err), burst)
+		logBurstFailure(l.With("error", err), burst)
 		return
 	}
-	l.WithField("burst_us", burst).Debug("updated container cpu burst")
+	l.Debug("updated container cpu burst", "burst_us", burst)
 }
 
 func writeBurstFile(pid int, burst int64) error {
@@ -88,7 +88,7 @@ func writeBurstFile(pid int, burst int64) error {
 // logBurstFailure warns the first time a burst cannot be applied and stays at
 // debug otherwise. Failed clears are always quiet since a host that never
 // accepted a burst has nothing to clear.
-func logBurstFailure(l *log.Entry, burst int64) {
+func logBurstFailure(l *slog.Logger, burst int64) {
 	if burst > 0 {
 		first := false
 		burstWarning.Do(func() { first = true })
@@ -112,7 +112,7 @@ func SetCpuBurst(ctx context.Context, cli *client.Client, containerID string, qu
 	if err != nil || res.Container.State == nil {
 		return
 	}
-	writeCpuBurst(log.WithField("container_id", containerID), res.Container.State.Pid, cpuBurstMicroseconds(quota, cfg.Percent))
+	writeCpuBurst(slog.With("container_id", containerID), res.Container.State.Pid, cpuBurstMicroseconds(quota, cfg.Percent))
 }
 
 // applyCpuBurst applies the configured CFS burst to the environment's container

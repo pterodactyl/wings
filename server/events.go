@@ -1,6 +1,8 @@
 package server
 
 import (
+	"fmt"
+
 	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 )
@@ -38,7 +40,8 @@ func (s *Server) Events() *events.Bus {
 func (s *Server) Sink(name system.SinkName) *system.SinkPool {
 	sink, ok := s.sinks[name]
 	if !ok {
-		s.Log().Fatalf("attempt to access nil sink: %s", name)
+		s.Log().Error("attempt to access nil sink", "sink", name)
+		panic(fmt.Sprintf("attempt to access nil sink: %s", name))
 	}
 	return sink
 }

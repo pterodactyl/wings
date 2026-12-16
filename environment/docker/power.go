@@ -2,12 +2,12 @@ package docker
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -154,7 +154,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 
 	// Handle signal based actions
 	if s.Type == remote.ProcessStopSignal {
-		log.WithField("signal_value", s.Value).Debug("stopping server using signal")
+		slog.Debug("stopping server using signal", "signal_value", s.Value)
 
 		// Handle some common signals - Default to SIGKILL
 		signal := "SIGKILL"
@@ -168,7 +168,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 		case "SIGKILL":
 			signal = "SIGKILL"
 		default:
-			log.Info("Unrecognised signal requested, defaulting to SIGKILL")
+			slog.Info("Unrecognised signal requested, defaulting to SIGKILL")
 		}
 
 		return e.SignalContainer(ctx, signal)
@@ -183,7 +183,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 	}
 
 	if s.Type == "" {
-		log.WithField("container_id", e.Id).Warn("no stop configuration detected for environment, using native docker stop")
+		slog.Warn("no stop configuration detected for environment, using native docker stop", "container_id", e.Id)
 	}
 
 	// Fallback to a native docker stop. As we aren't passing a signal to ContainerStop docker will
@@ -221,7 +221,7 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 	defer cancel()
 
 	doTermination := func(s string) error {
-		e.log().WithField("step", s).WithField("duration", duration).Warn("container stop did not complete in time, terminating process...")
+		e.log().Warn("container stop did not complete in time, terminating process...", "step", s, "duration", duration)
 		return e.Terminate(ctx, "SIGKILL")
 	}
 
@@ -237,7 +237,7 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 	case err := <-stopErr:
 		if err != nil {
 			if terminate {
-				e.log().WithField("error", err).Warn("failed to stop container")
+				e.log().Warn("failed to stop container", "error", err)
 				return doTermination("stop")
 			}
 			return err
@@ -271,7 +271,7 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 		}
 		if terminate {
 			if !errors.Is(err, context.DeadlineExceeded) {
-				e.log().WithField("error", err).Warn("error while waiting for container stop; terminating process")
+				e.log().Warn("error while waiting for container stop; terminating process", "error", err)
 			}
 			return doTermination("wait")
 		}

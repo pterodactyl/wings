@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -18,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ed25519"
 	"golang.org/x/crypto/ssh"
@@ -153,7 +153,7 @@ func (d *droppedLog) log(message string, key string) {
 	d.count = 0
 	d.last = time.Now()
 	d.mu.Unlock()
-	log.WithField("key", key).WithField("dropped", count).Warn("sftp: " + message)
+	slog.Warn("sftp: "+message, "key", key, "dropped", count)
 }
 
 func (d *droppedLog) logDebug(message string, key string) {
@@ -167,7 +167,7 @@ func (d *droppedLog) logDebug(message string, key string) {
 	d.count = 0
 	d.last = time.Now()
 	d.mu.Unlock()
-	log.WithField("key", key).WithField("count", count).Debug("sftp: " + message)
+	slog.Debug("sftp: "+message, "key", key, "count", count)
 }
 
 // connectionKey returns the key used to limit connections from the address. All
@@ -274,7 +274,7 @@ func (c *SFTPServer) Run() error {
 	}
 
 	public := string(ssh.MarshalAuthorizedKey(private.PublicKey()))
-	log.WithField("listen", c.Listen).WithField("public_key", strings.Trim(public, "\n")).Info("sftp server listening for connections")
+	slog.Info("sftp server listening for connections", "listen", c.Listen, "public_key", strings.Trim(public, "\n"))
 
 	return c.serve(listener, conf)
 }
@@ -298,7 +298,7 @@ func (c *SFTPServer) serve(listener net.Listener, conf *ssh.ServerConfig) error 
 			if delay > time.Second {
 				delay = time.Second
 			}
-			log.WithField("error", err).WithField("retry_in", delay).Error("sftp: failed to accept connection")
+			slog.Error("sftp: failed to accept connection", "error", err, "retry_in", delay)
 			time.Sleep(delay)
 			continue
 		}
@@ -327,7 +327,7 @@ func (c *SFTPServer) serve(listener net.Listener, conf *ssh.ServerConfig) error 
 			}
 			defer c.sessions.release(user)
 			if err := c.handle(sconn, chans, reqs); err != nil {
-				log.WithField("error", err).WithField("ip", conn.RemoteAddr().String()).Error("sftp: failed to accept inbound connection")
+				slog.Error("sftp: failed to accept inbound connection", "error", err, "ip", conn.RemoteAddr().String())
 			}
 		}(conn, key)
 	}
@@ -401,7 +401,7 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 				go func() {
 					select {
 					case <-connCtx.Done():
-						srv.Log().WithField("user", truncateLogValue(sconn.User(), maxLoggedUsernameLen)).Warn("sftp: terminating active connection")
+						srv.Log().Warn("sftp: terminating active connection", "user", truncateLogValue(sconn.User(), maxLoggedUsernameLen))
 						_ = sconn.Close()
 					case <-connDone:
 					}
@@ -508,7 +508,7 @@ func (c *SFTPServer) serveSession(ctx context.Context, conn *ssh.ServerConn, srv
 	go func() {
 		select {
 		case <-ctx.Done():
-			srv.Log().WithField("user", truncateLogValue(conn.User(), maxLoggedUsernameLen)).Warn("sftp: terminating active session")
+			srv.Log().Warn("sftp: terminating active session", "user", truncateLogValue(conn.User(), maxLoggedUsernameLen))
 			_ = rs.Close()
 		case <-done:
 		}
@@ -557,7 +557,7 @@ func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.Sftp
 	}
 
 	authAt := time.Now()
-	logger := log.WithFields(log.Fields{"subsystem": "sftp", "method": request.Type, "username": truncateLogValue(request.User, maxLoggedUsernameLen), "ip": request.IP})
+	logger := slog.With("subsystem", "sftp", "method", request.Type, "username", truncateLogValue(request.User, maxLoggedUsernameLen), "ip", request.IP)
 	logger.Debug("validating credentials for SFTP connection")
 
 	if len(request.User) > maxUsernameLen || !validUsernameRegexp.MatchString(request.User) {
@@ -571,12 +571,12 @@ func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.Sftp
 		if errors.As(err, &invalidCreds) {
 			logger.Warn("failed to validate user credentials (invalid username or password)")
 		} else {
-			logger.WithField("error", err).Error("encountered an error while trying to validate user credentials")
+			logger.Error("encountered an error while trying to validate user credentials", "error", err)
 		}
 		return nil, err
 	}
 
-	logger.WithField("server", resp.Server).Debug("credentials validated and matched to server instance")
+	logger.Debug("credentials validated and matched to server instance", "server", resp.Server)
 	permissions := ssh.Permissions{
 		Extensions: map[string]string{
 			"ip":          conn.RemoteAddr().String(),

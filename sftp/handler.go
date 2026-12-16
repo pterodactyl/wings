@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
@@ -39,7 +39,7 @@ type Handler struct {
 	fs          *filesystem.Filesystem
 	events      *eventHandler
 	permissions []string
-	logger      *log.Entry
+	logger      *slog.Logger
 	ro          bool
 	open        atomic.Int32
 	openDirs    atomic.Int32
@@ -137,7 +137,7 @@ func NewHandler(sc *ssh.ServerConn, srv *server.Server) (*Handler, error) {
 		fs:          srv.Filesystem(),
 		events:      &events,
 		ro:          config.Get().System.Sftp.ReadOnly,
-		logger:      log.WithFields(log.Fields{"subsystem": "sftp", "user": uuid, "ip": sc.RemoteAddr()}),
+		logger:      slog.With("subsystem", "sftp", "user", uuid, "ip", sc.RemoteAddr()),
 	}, nil
 }
 
@@ -172,7 +172,7 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		slot.close()
 		if !errors.Is(err, os.ErrNotExist) {
-			h.logger.WithField("error", err).Error("error processing readfile request")
+			h.logger.Error("error processing readfile request", "error", err)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return nil, sftp.ErrSSHFxNoSuchFile
@@ -188,7 +188,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if h.denied(request.Filepath) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	l := h.logger.WithField("source", request.Filepath)
+	l := h.logger.With("source", request.Filepath)
 	// If the user doesn't have enough space left on the server it should respond with an
 	// error since we won't be letting them write this file to the disk.
 	if !h.fs.HasSpaceAvailable(false) {
@@ -203,7 +203,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	_, sterr := h.fs.Stat(request.Filepath)
 	if sterr != nil {
 		if !errors.Is(sterr, os.ErrNotExist) {
-			l.WithField("error", sterr).Error("error while getting file reader")
+			l.Error("error while getting file reader", "error", sterr)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		permission = PermissionFileCreate
@@ -221,7 +221,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	f, err := h.fs.Touch(request.Filepath, os.O_RDWR|os.O_TRUNC)
 	if err != nil {
 		slot.close()
-		l.WithField("flags", request.Flags).WithField("error", err).Error("failed to open existing file on system")
+		l.Error("failed to open existing file on system", "flags", request.Flags, "error", err)
 		return nil, sftp.ErrSSHFxFailure
 	}
 	// Chown may or may not have been called in the touch function, so always do
@@ -267,9 +267,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	if h.denied(request.Filepath) || (request.Target != "" && h.denied(request.Target)) {
 		return sftp.ErrSSHFxPermissionDenied
 	}
-	l := h.logger.WithField("source", request.Filepath)
+	l := h.logger.With("source", request.Filepath)
 	if request.Target != "" {
-		l = l.WithField("target", request.Target)
+		l = l.With("target", request.Target)
 	}
 
 	switch request.Method {
@@ -296,7 +296,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 				if errors.Is(err, os.ErrNotExist) {
 					return sftp.ErrSSHFxNoSuchFile
 				}
-				l.WithField("error", err).Error("failed to perform setstat on item")
+				l.Error("failed to perform setstat on item", "error", err)
 				return sftp.ErrSSHFxFailure
 			}
 		}
@@ -307,7 +307,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 				if errors.Is(err, os.ErrNotExist) {
 					return sftp.ErrSSHFxNoSuchFile
 				}
-				l.WithField("error", err).Error("failed to update timestamps on item")
+				l.Error("failed to update timestamps on item", "error", err)
 				return sftp.ErrSSHFxFailure
 			}
 		}
@@ -320,7 +320,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
-			l.WithField("error", err).Error("failed to rename file")
+			l.Error("failed to rename file", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpRename, FileAction{Entity: request.Filepath, Target: request.Target})
@@ -333,7 +333,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		}
 		p := filepath.Clean(request.Filepath)
 		if err := h.fs.Delete(p); err != nil {
-			l.WithField("error", err).Error("failed to remove directory")
+			l.Error("failed to remove directory", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
@@ -346,7 +346,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		name := strings.Split(filepath.Clean(request.Filepath), "/")
 		p := strings.Join(name[0:len(name)-1], "/")
 		if err := h.fs.CreateDirectory(name[len(name)-1], p); err != nil {
-			l.WithField("error", err).Error("failed to create directory")
+			l.Error("failed to create directory", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpCreateDirectory, FileAction{Entity: request.Filepath})
@@ -357,7 +357,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		if err := h.fs.Symlink(request.Filepath, request.Target); err != nil {
-			l.WithField("target", request.Target).WithField("error", err).Error("failed to create symlink")
+			l.Error("failed to create symlink", "target", request.Target, "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 	// Called when deleting a file.
@@ -369,7 +369,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
-			l.WithField("error", err).Error("failed to remove a file")
+			l.Error("failed to remove a file", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
@@ -386,7 +386,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	// and will likely cause some issues. There is no logical check for if the file was removed
 	// because both of those cases (Rmdir, Remove) have an explicit return rather than break.
 	if err := h.fs.ChownOne(target); err != nil {
-		l.WithField("error", err).Warn("error chowning file")
+		l.Warn("error chowning file", "error", err)
 	}
 
 	return sftp.ErrSSHFxOk
@@ -418,7 +418,7 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 		entries, err := h.fs.ReadDirStat(request.Filepath)
 		if err != nil {
 			slot.close()
-			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
+			h.logger.Error("error while listing directory", "source", request.Filepath, "error", err)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		visible := entries[:0:0]
@@ -438,7 +438,7 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, sftp.ErrSSHFxNoSuchFile
 			}
-			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error performing stat on file")
+			h.logger.Error("error performing stat on file", "source", request.Filepath, "error", err)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return ListerAt([]os.FileInfo{st.FileInfo}), nil

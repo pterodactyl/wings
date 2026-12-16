@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"strings"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/google/uuid"
 	"github.com/mholt/archives"
 	"golang.org/x/sync/errgroup"
@@ -185,10 +185,10 @@ func (b *Backup) Ignored() string {
 
 // Returns a logger instance for this backup with the additional context fields
 // assigned to the output.
-func (b *Backup) log() *log.Entry {
-	l := log.WithField("backup", b.Identifier()).WithField("adapter", b.adapter)
+func (b *Backup) log() *slog.Logger {
+	l := slog.With("backup", b.Identifier(), "adapter", b.adapter)
 	for k, v := range b.logContext {
-		l = l.WithField(k, v)
+		l = l.With(k, v)
 	}
 	return l
 }

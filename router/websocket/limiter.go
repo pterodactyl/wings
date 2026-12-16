@@ -32,7 +32,7 @@ func (h *Handler) IsThrottled(e Event) bool {
 	h.limiter.mu.Unlock()
 
 	if notify {
-		h.Logger().WithField("event", e).Debug("throttling websocket due to event volume")
+		h.Logger().Debug("throttling websocket due to event volume", "event", e)
 		_ = h.SendThrottled(string(e))
 	}
 

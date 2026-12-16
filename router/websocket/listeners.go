@@ -31,7 +31,7 @@ func (h *Handler) registerListenerEvents(ctx context.Context) {
 		if err := h.listenForServerEvents(ctx); err != nil {
 			h.Logger().Warn("error while processing server event; closing websocket connection")
 			if err := h.Connection.Close(); err != nil {
-				h.Logger().WithField("error", errors.WithStack(err)).Error("error closing websocket connection")
+				h.Logger().Error("error closing websocket connection", "error", errors.WithStack(err))
 			}
 		}
 	}()
@@ -85,7 +85,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	h.server.Sink(system.InstallSink).On(installOutput)
 
 	onError := func(evt string, err2 error) {
-		h.Logger().WithField("event", evt).WithField("error", err2).Error("failed to send event over server websocket")
+		h.Logger().Error("failed to send event over server websocket", "event", evt, "error", err2)
 		// Avoid race conditions by only setting the error once and then canceling
 		// the context. This way if additional processing errors come through due
 		// to a massive flood of things you still only report and stop at the first.

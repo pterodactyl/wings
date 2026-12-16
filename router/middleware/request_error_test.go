@@ -1,60 +1,27 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 )
-
-type captureHandler struct {
-	mu      sync.Mutex
-	entries []string
-}
-
-func (h *captureHandler) HandleLog(e *log.Entry) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	var sb strings.Builder
-	sb.WriteString(e.Message)
-	for k, v := range e.Fields {
-		sb.WriteString(" " + k + "=")
-		sb.WriteString(strings.TrimSpace(fmtValue(v)))
-	}
-	h.entries = append(h.entries, sb.String())
-	return nil
-}
-
-func fmtValue(v interface{}) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case error:
-		return t.Error()
-	default:
-		return ""
-	}
-}
 
 func TestRequestErrorAbortDoesNotLogQuery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	h := &captureHandler{}
-	oldHandler, oldLevel := log.Log.(*log.Logger).Handler, log.Log.(*log.Logger).Level
-	log.SetHandler(h)
-	log.SetLevel(log.DebugLevel)
-	t.Cleanup(func() {
-		log.SetHandler(oldHandler)
-		log.SetLevel(oldLevel)
-	})
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -62,7 +29,7 @@ func TestRequestErrorAbortDoesNotLogQuery(t *testing.T) {
 
 	NewError(errors.New("boom")).Abort(c, http.StatusInternalServerError)
 
-	out := strings.Join(h.entries, "\n")
+	out := buf.String()
 	if out == "" {
 		t.Fatal("expected a log entry")
 	}

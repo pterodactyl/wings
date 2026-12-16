@@ -8,13 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"strings"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -90,7 +90,7 @@ func postTransfers(c *gin.Context) {
 		})
 		if err != nil {
 			if err := manager.Client().SetTransferStatus(context.Background(), u.String(), false); err != nil {
-				log.WithField("server", u.String()).WithField("status", false).WithError(err).Error("failed to set transfer status")
+				slog.Error("failed to set transfer status", "server", u.String(), "status", false, "error", err)
 			}
 			middleware.CaptureAndAbort(c, err)
 			return
@@ -207,10 +207,10 @@ out:
 				}
 				actual := h.Sum(nil)
 
-				trnsfr.Log().WithFields(log.Fields{
-					"expected": hex.EncodeToString(expected),
-					"actual":   hex.EncodeToString(actual),
-				}).Debug("checksums")
+				trnsfr.Log().Debug("checksums",
+					"expected", hex.EncodeToString(expected),
+					"actual", hex.EncodeToString(actual),
+				)
 
 				if !bytes.Equal(expected[:n], actual) {
 					middleware.CaptureAndAbort(c, errors.New("checksums don't match"))
@@ -269,15 +269,15 @@ func completeIncomingTransfer(manager *server.Manager, trnsfr *transfer.Transfer
 		})
 		trnsfr.Server.CleanupForDestroy()
 		if err := trnsfr.Server.Environment.Destroy(); err != nil {
-			trnsfr.Log().WithError(err).Warn("failed to remove server environment")
+			trnsfr.Log().Warn("failed to remove server environment", "error", err)
 		}
 		if err := os.RemoveAll(trnsfr.Server.Filesystem().Path()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			trnsfr.Log().WithError(err).Warn("failed to delete local server files")
+			trnsfr.Log().Warn("failed to delete local server files", "error", err)
 		}
 	}
 
 	if err := manager.Client().SetTransferStatus(context.Background(), trnsfr.Server.ID(), successful); err != nil {
-		trnsfr.Log().WithField("status", successful).WithError(err).Error("failed to set transfer status on panel")
+		trnsfr.Log().Error("failed to set transfer status on panel", "status", successful, "error", err)
 	}
 
 	if successful {

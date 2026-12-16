@@ -2,12 +2,12 @@ package router
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/router/downloader"
@@ -91,12 +91,11 @@ func postServerPower(c *gin.Context) {
 		}
 		if err := s.HandlePowerAction(data.Action, data.WaitSeconds); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				s.Log().WithField("action", data.Action).WithField("error", err).Warn("could not process server power action")
+				s.Log().Warn("could not process server power action", "action", data.Action, "error", err)
 			} else if errors.Is(err, server.ErrIsRunning) {
 				// Do nothing, this isn't something we care about for logging,
 			} else {
-				s.Log().WithFields(log.Fields{"action": data.Action, "wait_seconds": data.WaitSeconds, "error": err}).
-					Error("encountered error processing a server power action in the background")
+				s.Log().Error("encountered error processing a server power action in the background", "action", data.Action, "wait_seconds", data.WaitSeconds, "error", err)
 			}
 		}
 	}(s)
@@ -134,7 +133,7 @@ func postServerCommands(c *gin.Context) {
 
 	for _, command := range data.Commands {
 		if err := s.Environment.SendCommand(command); err != nil {
-			s.Log().WithFields(log.Fields{"command": command, "error": err}).Warn("failed to send command to server instance")
+			s.Log().Warn("failed to send command to server instance", "command", command, "error", err)
 		}
 	}
 
@@ -162,12 +161,12 @@ func postServerInstall(c *gin.Context) {
 	go func(s *server.Server) {
 		s.Log().Info("syncing server state with remote source before executing installation process")
 		if err := s.Sync(); err != nil {
-			s.Log().WithField("error", err).Error("failed to sync server state with Panel")
+			s.Log().Error("failed to sync server state with Panel", "error", err)
 			return
 		}
 
 		if err := s.Install(); err != nil {
-			s.Log().WithField("error", err).Error("failed to execute server installation process")
+			s.Log().Error("failed to execute server installation process", "error", err)
 		}
 	}(s)
 
@@ -187,7 +186,7 @@ func postServerReinstall(c *gin.Context) {
 
 	go func(s *server.Server) {
 		if err := s.Reinstall(); err != nil {
-			s.Log().WithField("error", err).Error("failed to complete server re-install process")
+			s.Log().Error("failed to complete server re-install process", "error", err)
 		}
 	}(s)
 
@@ -238,7 +237,7 @@ func deleteServer(c *gin.Context) {
 		p := fs.Path()
 		_ = fs.Close()
 		if err := os.RemoveAll(p); err != nil {
-			log.WithFields(log.Fields{"path": p, "error": err}).Warn("failed to remove server files during deletion process")
+			slog.Warn("failed to remove server files during deletion process", "path", p, "error", err)
 		}
 	}(s)
 

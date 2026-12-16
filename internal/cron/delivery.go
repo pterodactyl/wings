@@ -2,11 +2,11 @@ package cron
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"slices"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/internal/database"
 	"github.com/pterodactyl/wings/internal/models"
@@ -54,11 +54,12 @@ func deliver(ctx context.Context, client remote.Client, items []batchItem) ([]in
 		return nil, err
 	}
 	if len(items) == 1 {
-		log.WithField("subsystem", "cron").
-			WithField("event", items[0].activity.Event).
-			WithField("server", items[0].activity.Server).
-			WithField("error", err).
-			Warn("dropping activity event refused by the Panel")
+		slog.Warn("dropping activity event refused by the Panel",
+			"subsystem", "cron",
+			"event", items[0].activity.Event,
+			"server", items[0].activity.Server,
+			"error", err,
+		)
 		return items[0].ids, nil
 	}
 
@@ -188,8 +189,7 @@ func pruneActivityWithLimits(ctx context.Context, maxPerServer int64, maxTotal i
 	}
 
 	if deleted > 0 {
-		log.WithField("subsystem", "cron").WithField("deleted", deleted).
-			Warn("deleted the oldest stored activity events because too many are waiting to be sent")
+		slog.Warn("deleted the oldest stored activity events because too many are waiting to be sent", "subsystem", "cron", "deleted", deleted)
 	}
 	return nil
 }

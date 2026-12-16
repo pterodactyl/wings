@@ -6,9 +6,7 @@ toolchain go1.26.9
 
 require (
 	emperror.dev/errors v0.8.1
-	github.com/NYTimes/logrotate v1.0.0
 	github.com/acobaugh/osrelease v0.1.0
-	github.com/apex/log v1.9.0
 	github.com/beevik/etree v1.8.1
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/containerd/errdefs v1.0.0
@@ -24,7 +22,6 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/klauspost/pgzip v1.3.1
 	github.com/magiconair/properties v1.19.0
-	github.com/mattn/go-colorable v0.1.16
 	github.com/mholt/archives v0.1.5
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
@@ -80,6 +77,7 @@ require (
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
+	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mikelolasagasti/xz v1.0.1 // indirect
 	github.com/minio/minlz v1.0.1 // indirect

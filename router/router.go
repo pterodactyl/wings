@@ -2,12 +2,13 @@ package router
 
 import (
 	"crypto/tls"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/config"
@@ -87,12 +88,12 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
 	// this output in production and still get meaningful logs from it since they'll likely just be a huge
 	// spamfest.
 	router.Use(gin.LoggerWithFormatter(func(params gin.LogFormatterParams) string {
-		log.WithFields(log.Fields{
-			"client_ip":  params.ClientIP,
-			"status":     params.StatusCode,
-			"latency":    params.Latency,
-			"request_id": params.Keys["request_id"],
-		}).Debugf("%s %s", params.Method, tokenRegex.ReplaceAllString(params.Path, "$1***$3"))
+		slog.Debug(fmt.Sprintf("%s %s", params.Method, tokenRegex.ReplaceAllString(params.Path, "$1***$3")),
+			"client_ip", params.ClientIP,
+			"status", params.StatusCode,
+			"latency", params.Latency,
+			"request_id", params.Keys["request_id"],
+		)
 
 		return ""
 	}))

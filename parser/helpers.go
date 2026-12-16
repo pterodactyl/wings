@@ -2,13 +2,13 @@ package parser
 
 import (
 	"encoding/json"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -208,8 +208,7 @@ func (cfr *ConfigurationFileReplacement) SetAtPathway(doc []byte, path string, v
 		}
 		r, err := regexp.Compile(strings.TrimPrefix(cfr.IfValue, "regex:"))
 		if err != nil {
-			log.WithFields(log.Fields{"if_value": strings.TrimPrefix(cfr.IfValue, "regex:"), "error": err}).
-				Warn("configuration if_value using invalid regexp, cannot perform replacement")
+			slog.Warn("configuration if_value using invalid regexp, cannot perform replacement", "if_value", strings.TrimPrefix(cfr.IfValue, "regex:"), "error", err)
 			return doc, nil
 		}
 		v := resultPlainText(cur)
@@ -251,7 +250,7 @@ func (f *ConfigurationFile) LookupConfigurationValue(cfr ConfigurationFileReplac
 
 	res := gjson.GetBytes(f.configuration, strings.Join(segments, "."))
 	if !res.Exists() {
-		log.WithFields(log.Fields{"path": segments, "filename": f.FileName}).Debug("attempted to load a configuration value that does not exist")
+		slog.Debug("attempted to load a configuration value that does not exist", "path", segments, "filename", f.FileName)
 		return cfr.ReplaceWith.String(), nil
 	}
 

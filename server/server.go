@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,7 +13,6 @@ import (
 	"sync"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/creasty/defaults"
 	"github.com/google/uuid"
 
@@ -176,8 +176,8 @@ eloop:
 	return out
 }
 
-func (s *Server) Log() *log.Entry {
-	return log.WithField("server", s.ID())
+func (s *Server) Log() *slog.Logger {
+	return slog.With("server", s.ID())
 }
 
 // Sync syncs the state of the server on the Panel with Wings. This ensures that
@@ -326,7 +326,7 @@ func (s *Server) EnsureDataDirectoryExists() error {
 				return errors.WithStack(err)
 			}
 			if err := s.fs.Chown("/"); err != nil {
-				s.Log().WithField("error", err).Warn("server: failed to chown server data directory")
+				s.Log().Warn("server: failed to chown server data directory", "error", err)
 			}
 		} else {
 			return errors.WrapIf(err, "server: failed to stat server root directory")
@@ -346,7 +346,7 @@ func (s *Server) OnStateChange() {
 
 	// Emit the event to any listeners that are currently registered.
 	if prevState != s.Environment.State() {
-		s.Log().WithField("status", st).Debug("saw server status change event")
+		s.Log().Debug("saw server status change event", "status", st)
 		s.Events().Publish(StatusEvent, st)
 	}
 
@@ -374,7 +374,7 @@ func (s *Server) OnStateChange() {
 					server.Log().Info("did not restart server after crash; occurred too soon after the last")
 				} else {
 					s.PublishConsoleOutputFromDaemon("Server crash was detected but an error occurred while handling it.")
-					server.Log().WithField("error", err).Error("failed to handle server crash")
+					server.Log().Error("failed to handle server crash", "error", err)
 				}
 			}
 		}(s)

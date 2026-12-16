@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -49,16 +49,16 @@ func (s *Server) install(reinstall bool) error {
 		s.Log().Info("server configured to skip running installation scripts for this egg, not executing process")
 	}
 
-	s.Log().WithField("was_successful", err == nil).Debug("notifying panel of server install state")
+	s.Log().Debug("notifying panel of server install state", "was_successful", err == nil)
 	if serr := s.SyncInstallState(err == nil, reinstall); serr != nil {
-		l := s.Log().WithField("was_successful", err == nil)
+		l := s.Log().With("was_successful", err == nil)
 
 		// If the request was successful but there was an error with this request,
 		// attach the error to this log entry. Otherwise, ignore it in this log
 		// since whatever is calling this function should handle the error and
 		// will end up logging the same one.
 		if err == nil {
-			l.WithField("error", err)
+			l = l.With("error", serr)
 		}
 
 		l.Warn("failed to notify panel of server install state")
@@ -282,7 +282,7 @@ func (ip *InstallationProcess) Run() error {
 	// If this step fails, log a warning but don't exit out of the process. This is completely
 	// internal to the daemon's functionality, and does not affect the status of the server itself.
 	if err := ip.AfterExecute(cID); err != nil {
-		ip.Server.Log().WithField("error", err).Warn("failed to complete after-execute step of installation process")
+		ip.Server.Log().Warn("failed to complete after-execute step of installation process", "error", err)
 	}
 
 	return nil
@@ -316,7 +316,7 @@ func (ip *InstallationProcess) writeScriptToDisk() error {
 func (ip *InstallationProcess) pullInstallationImage() error {
 	registry, registryAuth := config.Get().Docker.RegistryCredentialsForImage(ip.Script.ContainerImage)
 	if registryAuth != nil {
-		log.WithField("registry", registry).Debug("using authentication for registry")
+		slog.Debug("using authentication for registry", "registry", registry)
 	}
 
 	// Get the ImagePullOptions.
@@ -324,7 +324,7 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 	if registryAuth != nil {
 		b64, err := registryAuth.Base64()
 		if err != nil {
-			log.WithError(err).Error("failed to get registry auth credentials")
+			slog.Error("failed to get registry auth credentials", "error", err)
 		}
 
 		// b64 is a string so if there is an error it will just be empty, not nil.
@@ -346,10 +346,10 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 					continue
 				}
 
-				log.WithFields(log.Fields{
-					"image": ip.Script.ContainerImage,
-					"err":   err.Error(),
-				}).Warn("unable to pull requested image from remote source, however the image exists locally")
+				slog.Warn("unable to pull requested image from remote source, however the image exists locally",
+					"image", ip.Script.ContainerImage,
+					"err", err.Error(),
+				)
 
 				// Okay, we found a matching container image, in that case just go ahead and return
 				// from this function, since there is nothing else we need to do here.
@@ -361,12 +361,12 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 	}
 	defer r.Close()
 
-	log.WithField("image", ip.Script.ContainerImage).Debug("pulling docker image... this could take a bit of time")
+	slog.Debug("pulling docker image... this could take a bit of time", "image", ip.Script.ContainerImage)
 
 	// Block continuation until the image has been pulled successfully.
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-		log.Debug(scanner.Text())
+		slog.Debug(scanner.Text())
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -404,11 +404,11 @@ func (ip *InstallationProcess) GetLogPath() string {
 func (ip *InstallationProcess) AfterExecute(containerId string) error {
 	defer func() {
 		if err := ip.RemoveContainer(); err != nil {
-			ip.Server.Log().WithField("error", err).Warn("failed to remove installation container")
+			ip.Server.Log().Warn("failed to remove installation container", "error", err)
 		}
 	}()
 
-	ip.Server.Log().WithField("container_id", containerId).Debug("pulling installation logs for server")
+	ip.Server.Log().Debug("pulling installation logs for server", "container_id", containerId)
 	reader, err := ip.client.ContainerLogs(ip.Server.Context(), containerId, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -436,7 +436,7 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 	// We write the contents of the container output to a more "permanent" file so that they
 	// can be referenced after this container is deleted. We'll also include the environment
 	// variables passed into the container to make debugging things a little easier.
-	ip.Server.Log().WithField("path", ip.GetLogPath()).Debug("writing most recent installation logs to disk")
+	ip.Server.Log().Debug("writing most recent installation logs to disk", "path", ip.GetLogPath())
 
 	tmpl, err := template.New("header").Parse(`Pterodactyl Server Installation Log
 
@@ -543,12 +543,12 @@ func (ip *InstallationProcess) Execute() (string, error) {
 		return "", err
 	}
 
-	ip.Server.Log().WithField("install_script", ip.tempDir()+"/install.sh").Info("creating install container for server process")
+	ip.Server.Log().Info("creating install container for server process", "install_script", ip.tempDir()+"/install.sh")
 	// Remove the temporary directory when the installation process finishes for this server container.
 	defer func() {
 		if err := os.RemoveAll(ip.tempDir()); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				ip.Server.Log().WithField("error", err).Warn("failed to remove temporary data directory after install process")
+				ip.Server.Log().Warn("failed to remove temporary data directory after install process", "error", err)
 			}
 		}
 	}()
@@ -562,7 +562,7 @@ func (ip *InstallationProcess) Execute() (string, error) {
 		return "", err
 	}
 
-	ip.Server.Log().WithField("container_id", r.ID).Info("running installation script for server in container")
+	ip.Server.Log().Info("running installation script for server in container", "container_id", r.ID)
 	if _, err := ip.client.ContainerStart(ctx, r.ID, client.ContainerStartOptions{}); err != nil {
 		return "", err
 	}
@@ -577,7 +577,7 @@ func (ip *InstallationProcess) Execute() (string, error) {
 	go func(id string) {
 		ip.Server.Events().Publish(DaemonMessageEvent, "Starting installation process, this could take a few minutes...")
 		if err := ip.StreamOutput(ctx, id); err != nil {
-			ip.Server.Log().WithField("error", err).Warn("error connecting to server install stream output")
+			ip.Server.Log().Warn("error connecting to server install stream output", "error", err)
 		}
 	}(r.ID)
 
@@ -611,7 +611,7 @@ func (ip *InstallationProcess) StreamOutput(ctx context.Context, id string) erro
 
 	err = system.ScanReader(reader, ip.Server.Sink(system.InstallSink).Push)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		ip.Server.Log().WithFields(log.Fields{"container_id": id, "error": err}).Warn("error processing install output lines")
+		ip.Server.Log().Warn("error processing install output lines", "container_id", id, "error", err)
 	}
 	return nil
 }

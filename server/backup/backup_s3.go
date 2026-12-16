@@ -58,7 +58,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 	}
 	defer func() {
 		if err := s.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.log().WithField("error", err).Warn("failed to remove local copy of backup")
+			s.log().Warn("failed to remove local copy of backup", "error", err)
 		}
 	}()
 
@@ -67,7 +67,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 		Ignore:     ignore,
 	}
 
-	s.log().WithField("path", s.Path()).Info("creating backup for server")
+	s.log().Info("creating backup for server", "path", s.Path())
 	if err := a.Create(ctx, s.Path()); err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 	if err != nil {
 		return nil, err
 	}
-	s.log().WithField("size", size).Debug("got size of backup")
+	s.log().Debug("got size of backup", "size", size)
 
 	s.log().Debug("attempting to get S3 upload urls from Panel...")
 	urls, err := s.client.GetBackupRemoteUploadURLs(ctx, s.Backup.Uuid, size)
@@ -133,7 +133,7 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 		return nil, err
 	}
 	s.log().Debug("got S3 upload urls from the Panel")
-	s.log().WithField("parts", len(urls.Parts)).Info("attempting to upload backup to s3 endpoint...")
+	s.log().Info("attempting to upload backup to s3 endpoint...", "parts", len(urls.Parts))
 
 	uploader := newS3FileUploader(rc)
 	for i, part := range urls.Parts {
@@ -150,16 +150,16 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 		// Attempt to upload the part.
 		etag, err := uploader.uploadPart(ctx, part, partSize)
 		if err != nil {
-			s.log().WithField("part_id", i+1).WithError(err).Warn("failed to upload part")
+			s.log().Warn("failed to upload part", "part_id", i+1, "error", err)
 			return nil, err
 		}
 		uploader.uploadedParts = append(uploader.uploadedParts, remote.BackupPart{
 			ETag:       etag,
 			PartNumber: i + 1,
 		})
-		s.log().WithField("part_id", i+1).Info("successfully uploaded backup part")
+		s.log().Info("successfully uploaded backup part", "part_id", i+1)
 	}
-	s.log().WithField("parts", len(urls.Parts)).Info("backup has been successfully uploaded")
+	s.log().Info("backup has been successfully uploaded", "parts", len(urls.Parts))
 
 	return uploader.uploadedParts, nil
 }

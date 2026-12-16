@@ -3,14 +3,14 @@ package remote
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
 
-	"github.com/pterodactyl/wings/internal/models"
-
 	"emperror.dev/errors"
-	"github.com/apex/log"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/pterodactyl/wings/internal/models"
 )
 
 const (
@@ -133,7 +133,7 @@ func (c *client) ValidateSftpCredentials(ctx context.Context, request SftpAuthRe
 	res, err := c.Post(ctx, "/sftp/auth", request)
 	if err != nil {
 		if err := AsRequestError(err); err != nil && (err.StatusCode() >= 400 && err.StatusCode() < 500) {
-			log.WithFields(log.Fields{"subsystem": "sftp", "username": request.User, "ip": request.IP}).Warn(err.Error())
+			slog.Warn(err.Error(), "subsystem", "sftp", "username", request.User, "ip", request.IP)
 			return auth, &SftpInvalidCredentialsError{}
 		}
 		return auth, err
