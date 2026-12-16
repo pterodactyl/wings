@@ -200,16 +200,20 @@ func (e *Environment) State() string {
 	return e.st.Load()
 }
 
-// SetState sets the state of the environment. This emits an event that server's
-// can hook into to take their own actions and track their own state based on
-// the environment.
-func (e *Environment) SetState(state string) {
+func validateState(state string) {
 	if state != environment.ProcessOfflineState &&
 		state != environment.ProcessStartingState &&
 		state != environment.ProcessRunningState &&
 		state != environment.ProcessStoppingState {
 		panic(errors.New(fmt.Sprintf("invalid server state received: %s", state)))
 	}
+}
+
+// SetState sets the state of the environment. This emits an event that server's
+// can hook into to take their own actions and track their own state based on
+// the environment.
+func (e *Environment) SetState(state string) {
+	validateState(state)
 
 	// Emit the event to any listeners that are currently registered.
 	if e.State() != state {
@@ -217,6 +221,20 @@ func (e *Environment) SetState(state string) {
 		e.st.Store(state)
 		e.Events().Publish(environment.StateChangeEvent, state)
 	}
+}
+
+// SetStateIf atomically transitions the environment from expected to state and
+// publishes a state change event only when the transition succeeds.
+func (e *Environment) SetStateIf(expected, state string) bool {
+	validateState(state)
+	if expected == state {
+		return e.State() == state
+	}
+	if !e.st.CompareAndSwap(expected, state) {
+		return false
+	}
+	e.Events().Publish(environment.StateChangeEvent, state)
+	return true
 }
 
 func (e *Environment) SetLogCallback(f func([]byte)) {

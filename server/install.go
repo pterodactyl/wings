@@ -80,6 +80,15 @@ func (s *Server) install(reinstall bool) error {
 // for the server egg. This does not touch any existing files for the server,
 // other than what the script modifies.
 func (s *Server) Reinstall() error {
+	if s.IsInProtectedState() {
+		if s.IsRestoring() {
+			return ErrServerIsRestoring
+		} else if s.IsTransferring() {
+			return ErrServerIsTransferring
+		}
+		return ErrServerIsInstalling
+	}
+
 	if s.Environment.State() != environment.ProcessOfflineState {
 		s.Log().Debug("waiting for server instance to enter a stopped state")
 		if err := s.Environment.WaitForStop(s.Context(), time.Second*10, true); err != nil {
@@ -228,7 +237,12 @@ func (s *Server) IsInProtectedState() bool {
 
 // RemoveContainer removes the installation container for the server.
 func (ip *InstallationProcess) RemoveContainer() error {
-	err := ip.client.ContainerRemove(ip.Server.Context(), ip.Server.ID()+"_installer", container.RemoveOptions{
+	// Use a dedicated timeout context so removal still completes when the
+	// server context has already been canceled (e.g. during server deletion).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	err := ip.client.ContainerRemove(ctx, ip.Server.ID()+"_installer", container.RemoveOptions{
 		RemoveVolumes: true,
 		Force:         true,
 	})
@@ -244,17 +258,16 @@ func (ip *InstallationProcess) RemoveContainer() error {
 // are stored in an installation log in the server's configuration directory.
 func (ip *InstallationProcess) Run() error {
 	ip.Server.Log().Debug("acquiring installation process lock")
-	if !ip.Server.installing.SwapIf(true) {
+	if !ip.Server.StartInstalling() {
 		return errors.New("install: cannot obtain installation lock")
 	}
-	ip.Server.Sftp().CancelAll()
 
 	// We now have an exclusive lock on this installation process. Ensure that whenever this
 	// process is finished that the semaphore is released so that other processes and be executed
 	// without encountering a wait timeout.
 	defer func() {
 		ip.Server.Log().Debug("releasing installation process lock")
-		ip.Server.installing.Store(false)
+		ip.Server.SetInstalling(false)
 	}()
 
 	if err := ip.BeforeExecute(); err != nil {

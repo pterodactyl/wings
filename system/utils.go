@@ -202,6 +202,17 @@ func (as *AtomicString) Load() string {
 	return as.v
 }
 
+// CompareAndSwap atomically updates the value to new if it currently equals old.
+func (as *AtomicString) CompareAndSwap(old, new string) bool {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.v != old {
+		return false
+	}
+	as.v = new
+	return true
+}
+
 func (as *AtomicString) UnmarshalJSON(b []byte) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()

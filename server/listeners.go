@@ -181,9 +181,13 @@ func (s *Server) onConsoleOutput(data []byte) {
 			}).Debug("detected server in running state based on console line output")
 
 			// If the specific line of output is one that would mark the server as started,
-			// set the server to that state. Only do this if the server is not currently stopped
-			// or stopping.
-			s.Environment.SetState(environment.ProcessRunningState)
+			// set the server to that state. Only do this if the server is still starting
+			// so a concurrent stop is not overwritten.
+			if cas, ok := s.Environment.(interface{ SetStateIf(string, string) bool }); ok {
+				cas.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState)
+			} else if s.Environment.State() == environment.ProcessStartingState {
+				s.Environment.SetState(environment.ProcessRunningState)
+			}
 			break
 		}
 	}

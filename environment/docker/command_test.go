@@ -10,6 +10,7 @@ import (
 	"github.com/docker/docker/api/types"
 
 	"github.com/pterodactyl/wings/environment"
+	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 )
 
@@ -139,5 +140,29 @@ func TestSendCommandContextRespectsCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected sendCommandContext to abort promptly when context is canceled")
+	}
+}
+
+func TestSetStateIfDoesNotOverwriteStoppingState(t *testing.T) {
+	e := &Environment{
+		meta:    &Metadata{},
+		st:      system.NewAtomicString(environment.ProcessStartingState),
+		emitter: events.NewBus(),
+	}
+
+	e.SetState(environment.ProcessStoppingState)
+	if e.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState) {
+		t.Fatal("expected transition from starting to running to fail once stopping")
+	}
+	if got := e.State(); got != environment.ProcessStoppingState {
+		t.Fatalf("expected state to remain stopping, got %s", got)
+	}
+
+	e.SetState(environment.ProcessStartingState)
+	if !e.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState) {
+		t.Fatal("expected transition from starting to running to succeed")
+	}
+	if got := e.State(); got != environment.ProcessRunningState {
+		t.Fatalf("expected state to become running, got %s", got)
 	}
 }
