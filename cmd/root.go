@@ -422,14 +422,8 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 }
 
-// shutdownOnSignal waits for a signal, then saves the state of every server and
-// stops the HTTP server, which returns from Serve so that Wings can exit.
-func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *http.Server) {
-	sig := <-signals
-	log.WithField("signal", sig.String()).Info("received signal, shutting down")
-	shutdownServer(manager, srv)
-}
-
+// shutdownServer saves the state of every server and stops the HTTP server,
+// which returns from Serve so that Wings can exit.
 func shutdownServer(manager *server.Manager, srv *http.Server) {
 	if err := manager.PersistStates(); err != nil {
 		log.WithField("error", err).Warn("failed to persist server states to disk")

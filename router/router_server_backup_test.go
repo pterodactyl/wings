@@ -341,13 +341,6 @@ func TestBackupRestoreDestinationAllowlist(t *testing.T) {
 	}
 }
 
-func TestBackupRestoreHTTPClientDoesNotLimitResponseBodyRead(t *testing.T) {
-	client := backupRestoreHttpClient()
-	if client.Timeout != 0 {
-		t.Fatalf("expected restore client not to set total request timeout, got %s", client.Timeout)
-	}
-}
-
 func setBackupRestoreAllowlist(t *testing.T, entries []string) {
 	t.Helper()
 

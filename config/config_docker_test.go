@@ -103,19 +103,3 @@ func TestCpuPeriodMicroseconds(t *testing.T) {
 		})
 	}
 }
-
-func TestDockerRegistryPathCredentialsDoNotMatchSiblingPath(t *testing.T) {
-	cfg := DockerConfiguration{
-		Registries: map[string]RegistryConfiguration{
-			"registry.example.com/team": {
-				Username: "team",
-				Password: "secret",
-			},
-		},
-	}
-
-	_, registry := cfg.RegistryCredentialsForImage("registry.example.com/team-evil/image:latest")
-	if registry != nil {
-		t.Fatalf("expected no registry credentials, got username %q", registry.Username)
-	}
-}

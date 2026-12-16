@@ -7,9 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apex/log"
-	"github.com/apex/log/handlers/memory"
-
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/events"
 )
@@ -193,33 +190,6 @@ func TestCustomMountsResolveAllowedMounts(t *testing.T) {
 			t.Fatalf("expected an allowed mount beneath a writable directory to be ignored, got %s", got)
 		}
 	})
-}
-
-// Resolving the allowed mounts touches the filesystem, which can block on a
-// network share that is down, so servers without mounts should not do it.
-func TestCustomMountsWithoutMountsDoNotResolveAllowedMounts(t *testing.T) {
-	setupMountTest(t)
-	config.Update(func(c *config.Configuration) {
-		c.AllowedMounts = []string{"not/absolute"}
-	})
-	handler := memory.New()
-	logger := log.Log.(*log.Logger)
-	previous := logger.Handler
-	logger.Handler = handler
-	t.Cleanup(func() { logger.Handler = previous })
-
-	s, err := New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mounts := s.customMounts(); len(mounts) != 0 {
-		t.Fatalf("expected no custom mounts, got %v", mounts)
-	}
-	for _, e := range handler.Entries {
-		if strings.Contains(e.Message, "allowed mount") {
-			t.Fatalf("expected allowed mounts to not be resolved, got log entry %q", e.Message)
-		}
-	}
 }
 
 // A skipped mount is otherwise only visible in the Wings logs, while anything

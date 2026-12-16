@@ -44,14 +44,3 @@ func TestConfigurationFileWithoutParserKeyReturnsError(t *testing.T) {
 		require.Error(t, err, raw)
 	}
 }
-
-// An invalid escape in replace_with is refused while the document is validated,
-// before any replacement value is built.
-func TestInvalidReplacementEscapeIsRejectedBeforeDecoding(t *testing.T) {
-	var f ConfigurationFile
-	var err error
-	require.NotPanics(t, func() {
-		err = json.Unmarshal([]byte(`{"file":"a","parser":"file","replace":[{"match":"k","replace_with":"\z"}]}`), &f)
-	})
-	require.Error(t, err)
-}

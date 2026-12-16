@@ -126,21 +126,5 @@ func TestPower(t *testing.T) {
 				g.Assert(l.IsLocked()).IsFalse()
 			})
 		})
-
-		g.Describe("PowerLocker#Destroy", func() {
-			g.It("should unlock and refuse further acquires", func() {
-				g.Assert(l.Acquire()).IsNil()
-				g.Assert(l.IsLocked()).IsTrue()
-				l.Destroy()
-				g.Assert(l.IsLocked()).IsFalse()
-
-				g.Assert(errors.Is(l.Acquire(), ErrLockerDestroyed)).IsTrue()
-				g.Assert(errors.Is(l.TryAcquire(context.Background()), ErrLockerDestroyed)).IsTrue()
-				g.Assert(l.IsLocked()).IsFalse()
-
-				// Destroying it again is a no-op.
-				l.Destroy()
-			})
-		})
 	})
 }

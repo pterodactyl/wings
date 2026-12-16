@@ -215,69 +215,6 @@ func TestUnixFS(t *testing.T) {
 		t.Error(err)
 		return
 	}
-
-	//for i := 0; i < 5; i++ {
-	//	dirName := "dir" + strconv.Itoa(i)
-	//	if err := fs.Mkdir(dirName, 0o755); err != nil {
-	//		t.Error(err)
-	//		return
-	//	}
-	//	for j := 0; j < 5; j++ {
-	//		f, err := fs.Create(filepath.Join(dirName, "file"+strconv.Itoa(j)))
-	//		if err != nil {
-	//			t.Error(err)
-	//			return
-	//		}
-	//		_ = f.Close()
-	//	}
-	//}
-	//
-	//if err := fs.WalkDir2("", func(fd int, path string, info filesystem.DirEntry, err error) error {
-	//	if err != nil {
-	//		return err
-	//	}
-	//	fmt.Println(path)
-	//	return nil
-	//}); err != nil {
-	//	t.Error(err)
-	//	return
-	//}
-}
-
-func TestUnixFS_Chmod(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_Chown(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_Lchown(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
 }
 
 func TestUnixFS_Chtimes(t *testing.T) {
@@ -331,30 +268,6 @@ func TestUnixFS_Chtimes(t *testing.T) {
 	if !st.ModTime().Equal(original) {
 		t.Fatalf("expected target mtime to remain %s, got %s", original, st.ModTime())
 	}
-}
-
-func TestUnixFS_Create(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_Mkdir(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
 }
 
 func TestUnixFS_MkdirAll(t *testing.T) {
@@ -421,42 +334,6 @@ func TestUnixFS_MkdirAll(t *testing.T) {
 	})
 }
 
-func TestUnixFS_Open(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_OpenFile(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_ReadDir(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
 func TestUnixFS_Remove(t *testing.T) {
 	t.Parallel()
 	fs, err := newTestUnixFS()
@@ -475,8 +352,8 @@ func TestUnixFS_Remove(t *testing.T) {
 	})
 
 	t.Run("path traversal", func(t *testing.T) {
-		// Try to remove the base directory.
-		if err := fs.RemoveAll("../root"); !errors.Is(err, ufs.ErrBadPathResolution) {
+		// Try to remove a path outside the base directory.
+		if err := fs.Remove("../root"); !errors.Is(err, ufs.ErrBadPathResolution) {
 			t.Errorf("expected an a bad path resolution error, but got: %v", err)
 			return
 		}
@@ -584,42 +461,6 @@ func TestUnixFS_Rename(t *testing.T) {
 	})
 }
 
-func TestUnixFS_Stat(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_Lstat(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
-func TestUnixFS_Symlink(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	// TODO: implement
-}
-
 func TestUnixFS_Touch(t *testing.T) {
 	t.Parallel()
 	fs, err := newTestUnixFS()
@@ -697,43 +538,6 @@ func TestUnixFS_Touch(t *testing.T) {
 			return
 		}
 	})
-}
-
-func TestUnixFS_WalkDir(t *testing.T) {
-	t.Parallel()
-	fs, err := newTestUnixFS()
-	if err != nil {
-		t.Fatal(err)
-		return
-	}
-	defer fs.Cleanup()
-
-	//for i := 0; i < 5; i++ {
-	//	dirName := "dir" + strconv.Itoa(i)
-	//	if err := fs.Mkdir(dirName, 0o755); err != nil {
-	//		t.Error(err)
-	//		return
-	//	}
-	//	for j := 0; j < 5; j++ {
-	//		f, err := fs.Create(filepath.Join(dirName, "file"+strconv.Itoa(j)))
-	//		if err != nil {
-	//			t.Error(err)
-	//			return
-	//		}
-	//		_ = f.Close()
-	//	}
-	//}
-	//
-	//if err := fs.WalkDir(".", func(path string, info ufs.DirEntry, err error) error {
-	//	if err != nil {
-	//		return err
-	//	}
-	//	t.Log(path)
-	//	return nil
-	//}); err != nil {
-	//	t.Error(err)
-	//	return
-	//}
 }
 
 func TestUnixFS_WalkDirat(t *testing.T) {

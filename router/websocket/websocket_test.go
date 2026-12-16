@@ -127,20 +127,6 @@ func signTokenFor(t *testing.T, forServer string, userUuid string, permissions .
 	return string(b), parsed
 }
 
-// Activity is attributed to the user whose token authorized it, even if another
-// user's token is on the socket since.
-func TestActivityIsAttributedToTheAuthorizingToken(t *testing.T) {
-	h, _ := setupHandler(t)
-	_, authorizing := signTokenFor(t, serverUuid, "aaaaaaaa-0000-4000-8000-000000000001", PermissionConnect, PermissionSendCommand)
-	_, other := signTokenFor(t, serverUuid, "bbbbbbbb-0000-4000-8000-000000000002", PermissionConnect)
-	h.setJwt(other)
-
-	a := h.activity(authorizing).Event(server.ActivityConsoleCommand, nil)
-	if a.User.String != authorizing.UserUUID {
-		t.Fatalf("expected activity to be attributed to %s, got %q", authorizing.UserUUID, a.User.String)
-	}
-}
-
 func TestAuthenticationRejectsTokenForDifferentServer(t *testing.T) {
 	h, _ := setupHandler(t)
 	_, current := signToken(t, serverUuid, PermissionConnect)

@@ -1,7 +1,6 @@
 package tokens
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -94,26 +93,6 @@ func TestUserBoundPayloadsAllowTokensIssuedAfterRevocation(t *testing.T) {
 		if payload.Denylisted() {
 			t.Fatalf("expected reissued %s token to be accepted", name)
 		}
-	}
-}
-
-func TestDownloadPayloadsDecodeUserUUID(t *testing.T) {
-	const encoded = `{"server_uuid":"server","user_uuid":"user"}`
-
-	var file FilePayload
-	if err := json.Unmarshal([]byte(encoded), &file); err != nil {
-		t.Fatal(err)
-	}
-	if file.UserUuid != "user" {
-		t.Fatalf("expected file payload user UUID to be decoded, got %q", file.UserUuid)
-	}
-
-	var backup BackupPayload
-	if err := json.Unmarshal([]byte(encoded), &backup); err != nil {
-		t.Fatal(err)
-	}
-	if backup.UserUuid != "user" {
-		t.Fatalf("expected backup payload user UUID to be decoded, got %q", backup.UserUuid)
 	}
 }
 

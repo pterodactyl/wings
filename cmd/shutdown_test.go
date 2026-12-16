@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -15,9 +14,9 @@ import (
 	"github.com/pterodactyl/wings/server"
 )
 
-// On a signal the server states are saved and the HTTP server stops, so that
+// On shutdown the server states are saved and the HTTP server stops, so that
 // Wings exits instead of being killed.
-func TestShutdownOnSignalSavesStatesAndStopsServer(t *testing.T) {
+func TestShutdownServerSavesStatesAndStopsServer(t *testing.T) {
 	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
 	require.NoError(t, err)
 	cfg.AuthenticationToken = "test-token"
@@ -30,9 +29,7 @@ func TestShutdownOnSignalSavesStatesAndStopsServer(t *testing.T) {
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(l) }()
 
-	signals := make(chan os.Signal, 1)
-	go shutdownOnSignal(signals, server.NewEmptyManager(nil), srv)
-	signals <- syscall.SIGTERM
+	go shutdownServer(server.NewEmptyManager(nil), srv)
 
 	select {
 	case err := <-served:

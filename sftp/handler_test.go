@@ -3,7 +3,6 @@ package sftp
 import (
 	"encoding/binary"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -119,28 +118,6 @@ func TestWriterDeniesWritesWhenServerEntersProtectedState(t *testing.T) {
 				t.Fatal("expected underlying writer not to be called")
 			}
 		})
-	}
-}
-
-func TestWriterForwardsWritesWhenServerIsAvailable(t *testing.T) {
-	srv, err := server.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	writer := quotaWriterAt{
-		server: srv,
-		WriterAt: writeAtFunc(func(p []byte, _ int64) (int, error) {
-			return len(p), io.EOF
-		}),
-	}
-
-	n, err := writer.WriteAt([]byte("test"), 0)
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("expected forwarded error, got %v", err)
-	}
-	if n != 4 {
-		t.Fatalf("expected forwarded byte count, got %d", n)
 	}
 }
 

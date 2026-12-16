@@ -68,9 +68,10 @@ func startTimeoutTestServerWithClosed(t *testing.T) (string, *atomic.Int64) {
 // Requests have a deadline whichever way they are routed.
 func TestSlowRequestBodiesAreTimedOutBeforeRouting(t *testing.T) {
 	requests := map[string]string{
-		"redirect": "POST /upload/file/ HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
-		"chunked":  "POST /api/servers/ HTTP/1.1\r\nHost: wings\r\nTransfer-Encoding: chunked\r\n\r\n",
-		"options":  "OPTIONS * HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
+		"redirect":        "POST /upload/file/ HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
+		"chunked":         "POST /api/servers/ HTTP/1.1\r\nHost: wings\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"options":         "OPTIONS * HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
+		"unauthenticated": "POST /api/update HTTP/1.1\r\nHost: wings\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n",
 	}
 	for name, head := range requests {
 		t.Run(name, func(t *testing.T) {
@@ -155,23 +156,6 @@ func TestSlowRequestHeadersAreTimedOut(t *testing.T) {
 	defer conn.Close()
 
 	go trickle(conn, "GET /api/system HTTP/1.1\r\nHost: wings\r\nX-Slow: "+strings.Repeat("a", 1000), time.Millisecond*50)
-	if err := waitForClose(conn, time.Second*3); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestSlowUnauthenticatedRequestBodyIsTimedOut(t *testing.T) {
-	addr := startTimeoutTestServer(t)
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	if _, err := conn.Write([]byte("POST /api/update HTTP/1.1\r\nHost: wings\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	go trickle(conn, strings.Repeat(" ", 1000), time.Millisecond*50)
 	if err := waitForClose(conn, time.Second*3); err != nil {
 		t.Fatal(err)
 	}

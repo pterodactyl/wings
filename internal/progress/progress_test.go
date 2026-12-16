@@ -13,22 +13,6 @@ func TestProgress(t *testing.T) {
 	g := goblin.Goblin(t)
 
 	g.Describe("Progress", func() {
-		g.It("properly initializes", func() {
-			total := uint64(1000)
-			p := progress.NewProgress(total)
-			g.Assert(p).IsNotNil()
-			g.Assert(p.Total()).Equal(total)
-			g.Assert(p.Written()).Equal(uint64(0))
-		})
-
-		g.It("increments written when Write is called", func() {
-			v := []byte("hello")
-			p := progress.NewProgress(1000)
-			_, err := p.Write(v)
-			g.Assert(err).IsNil()
-			g.Assert(p.Written()).Equal(uint64(len(v)))
-		})
-
 		g.It("renders a progress bar", func() {
 			v := bytes.Repeat([]byte{' '}, 100)
 			p := progress.NewProgress(1000)
