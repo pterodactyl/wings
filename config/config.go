@@ -36,18 +36,7 @@ const DefaultLocation = "/etc/pterodactyl/config.yml"
 // @see https://blog.cloudflare.com/exposing-go-on-the-internet
 var DefaultTLSConfig = &tls.Config{
 	NextProtos: []string{"h2", "http/1.1"},
-	CipherSuites: []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-	},
-	PreferServerCipherSuites: true,
-	MinVersion:               tls.VersionTLS12,
-	MaxVersion:               tls.VersionTLS13,
-	CurvePreferences:         []tls.CurveID{tls.X25519, tls.CurveP256},
+	MinVersion: tls.VersionTLS12,
 }
 
 var (
@@ -630,7 +619,8 @@ func EnsurePterodactylUser() error {
 	// If an error is returned but it isn't the unknown user error just abort
 	// the process entirely. If we did find a user, return it immediately.
 	if err != nil {
-		if _, ok := err.(user.UnknownUserError); !ok {
+		var unknownErr user.UnknownUserError
+		if !errors.As(err, &unknownErr) {
 			return err
 		}
 	} else {
@@ -678,7 +668,7 @@ nogroup:x:65534:`,
 		_config.System.User.Gid,
 	))
 	if err := os.WriteFile(filepath.Join(passwd.Directory, "group"), v, 0o644); err != nil { //nolint:gosec // mounted as /etc/group, which containers must be able to read
-		return fmt.Errorf("failed to write file to %s/group: %v", passwd.Directory, err)
+		return fmt.Errorf("failed to write file to %s/group: %w", passwd.Directory, err)
 	}
 
 	v = []byte(fmt.Sprintf(
@@ -690,7 +680,7 @@ nobody:x:65534:65534::/var/empty:/bin/sh
 		_config.System.User.Gid,
 	))
 	if err := os.WriteFile(filepath.Join(passwd.Directory, "passwd"), v, 0o644); err != nil { //nolint:gosec // mounted as /etc/passwd, which containers must be able to read
-		return fmt.Errorf("failed to write file to %s/passwd: %v", passwd.Directory, err)
+		return fmt.Errorf("failed to write file to %s/passwd: %w", passwd.Directory, err)
 	}
 	return nil
 }
@@ -750,7 +740,7 @@ func ConfigureDirectories() error {
 	// symlink, and if so resolve to its final real path, and then update the configuration to use
 	// that.
 	if d, err := filepath.EvalSymlinks(_config.System.Data); err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	} else if d != _config.System.Data {
@@ -806,24 +796,20 @@ func EnableLogRotation() error {
 		return nil
 	}
 
-	if st, err := os.Stat("/etc/logrotate.d"); err != nil && !os.IsNotExist(err) {
+	if st, err := os.Stat("/etc/logrotate.d"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	} else if (err != nil && os.IsNotExist(err)) || !st.IsDir() {
+	} else if (err != nil && errors.Is(err, os.ErrNotExist)) || !st.IsDir() {
 		return nil
 	}
-	if _, err := os.Stat("/etc/logrotate.d/wings"); err == nil || !os.IsNotExist(err) {
-		return err
-	}
 
-	log.Info("no log rotation configuration found: adding file now")
-	// If we've gotten to this point it means the logrotate directory exists on the system
-	// but there is not a file for wings already. In that case, let us write a new file to
-	// it so files can be rotated easily.
-	f, err := os.Create("/etc/logrotate.d/wings")
+	f, err := os.OpenFile("/etc/logrotate.d/wings", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // standard logrotate config file permissions
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
 		return err
 	}
-	defer f.Close()
+	log.Info("no log rotation configuration found: adding file now")
 
 	t, err := template.New("logrotate").Parse(`{{.LogDirectory}}/wings.log {
     size 10M
@@ -838,10 +824,15 @@ func EnableLogRotation() error {
     endscript
 }`)
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 
-	return errors.Wrap(t.Execute(f, _config.System), "config: failed to write logrotate to disk")
+	if err := t.Execute(f, _config.System); err != nil {
+		_ = f.Close()
+		return errors.Wrap(err, "config: failed to write logrotate to disk")
+	}
+	return errors.Wrap(f.Close(), "config: failed to close logrotate configuration file")
 }
 
 // GetStatesPath returns the location of the JSON file that tracks server states.
@@ -862,7 +853,7 @@ func ConfigureTimezone() error {
 	if _config.System.Timezone == "" {
 		b, err := os.ReadFile("/etc/timezone")
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				return errors.WithMessage(err, "config: failed to open timezone file")
 			}
 

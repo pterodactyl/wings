@@ -306,11 +306,11 @@ func (ip *InstallationProcess) writeScriptToDisk() error {
 	if err != nil {
 		return errors.WithMessage(err, "failed to write server installation script to disk before mount")
 	}
-	defer f.Close()
 	if _, err := io.Copy(f, strings.NewReader(strings.ReplaceAll(ip.Script.Script, "\r\n", "\n"))); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return nil
+	return f.Close()
 }
 
 // Pulls the docker image to be used for the installation container.
@@ -427,7 +427,12 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	// We write the contents of the container output to a more "permanent" file so that they
 	// can be referenced after this container is deleted. We'll also include the environment
@@ -467,7 +472,8 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 		}
 	}
 
-	return nil
+	closed = true
+	return f.Close()
 }
 
 // Execute executes the installation process inside a specially created docker
@@ -542,7 +548,7 @@ func (ip *InstallationProcess) Execute() (string, error) {
 	// Remove the temporary directory when the installation process finishes for this server container.
 	defer func() {
 		if err := os.RemoveAll(ip.tempDir()); err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				ip.Server.Log().WithField("error", err).Warn("failed to remove temporary data directory after install process")
 			}
 		}

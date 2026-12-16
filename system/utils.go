@@ -3,6 +3,7 @@ package system
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,12 +25,7 @@ var maxBufferSize = 64 * 1024
 
 // FirstNotEmpty returns the first string passed in that is not an empty value.
 func FirstNotEmpty(v ...string) string {
-	for _, val := range v {
-		if val != "" {
-			return val
-		}
-	}
-	return ""
+	return cmp.Or(v...)
 }
 
 func MustInt(v string) int {
@@ -90,12 +86,12 @@ func ScanReader(r io.Reader, callback func(line []byte)) error {
 			}
 			// If we encountered an error with something in ReadLine that was not an
 			// EOF just abort the entire process here.
-			if err != nil && err != io.EOF {
+			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
 			// Finish this loop and begin outputting the line if there is no prefix
 			// (the line fit into the default buffer), or if we hit the end of the line.
-			if !isPrefix || err == io.EOF {
+			if !isPrefix || errors.Is(err, io.EOF) {
 				break
 			}
 		}
@@ -113,7 +109,7 @@ func ScanReader(r io.Reader, callback func(line []byte)) error {
 
 		// If the error we got previously that lead to the line being output is
 		// an io.EOF we want to exit the entire looping process.
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 	}

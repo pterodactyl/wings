@@ -1,5 +1,7 @@
 package installer
 
+import "errors"
+
 type validationError struct {
 	msg string
 }
@@ -9,9 +11,8 @@ func (e *validationError) Error() string {
 }
 
 func IsValidationError(err error) bool {
-	_, ok := err.(*validationError)
-
-	return ok
+	var target *validationError
+	return errors.As(err, &target)
 }
 
 func NewValidationError(msg string) error {

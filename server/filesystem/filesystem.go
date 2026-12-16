@@ -169,11 +169,13 @@ func (fs *Filesystem) Writefile(p string, r io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("error touching file: %w", err)
 	}
-	defer file.Close()
 
 	// Do not use CopyBuffer here, it is wasteful as the file implements
 	// io.ReaderFrom, which causes it to not use the buffer anyways.
 	n, err := io.Copy(file, r)
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
 
 	// Adjust the disk usage to account for the old size and the new size of the file.
 	fs.unixFS.Add(n - currentSize)
@@ -181,7 +183,7 @@ func (fs *Filesystem) Writefile(p string, r io.Reader) error {
 	if err := fs.chownFile(p); err != nil {
 		return fmt.Errorf("error chowning file: %w", err)
 	}
-	// Return the error from io.Copy.
+	// Return the error from io.Copy or Close.
 	return err
 }
 
@@ -207,7 +209,12 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
 
 	// Check that the new size we're writing to the disk can fit, and reserve it so that
 	// writes happening at the same time cannot each use the space that is left. If there
@@ -236,6 +243,10 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 		// Do not use CopyBuffer here, it is wasteful as the file implements
 		// io.ReaderFrom, which causes it to not use the buffer anyways.
 		n, err = io.Copy(file, io.LimitReader(r, newSize))
+	}
+	closed = true
+	if cerr := file.Close(); err == nil {
+		err = cerr
 	}
 
 	// Adjust the disk usage to account for the old size and the new size of the file.
@@ -491,11 +502,12 @@ func (fs *Filesystem) Copy(p string) error {
 			return err
 		}
 	}
-	defer dst.Close()
-
 	// Do not use CopyBuffer here, it is wasteful as the file implements
 	// io.ReaderFrom, which causes it to not use the buffer anyways.
 	n, err := io.Copy(dst, io.LimitReader(source, currentSize))
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
 	used = n
 
 	if !fs.isTest {
@@ -503,7 +515,7 @@ func (fs *Filesystem) Copy(p string) error {
 			return err
 		}
 	}
-	// Return the error from io.Copy.
+	// Return the error from io.Copy or Close.
 	return err
 }
 

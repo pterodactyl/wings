@@ -264,7 +264,7 @@ func (a *Archive) callback(opts ...walkFunc) walkFunc {
 		// a non-nil error we will exit immediately.
 		for _, opt := range opts {
 			if err := opt(dirfd, name, relative, d); err != nil {
-				if err == SkipThis {
+				if errors.Is(err, SkipThis) {
 					return nil
 				}
 				return err
@@ -352,21 +352,15 @@ func (a *Archive) addToArchive(dirfd int, name, relative string, entry ufs.DirEn
 		return nil
 	}
 
-	// If the buffer size is larger than the file size, create a smaller buffer to hold the file.
-	var buf []byte
-	if header.Size < memory {
-		buf = make([]byte, header.Size)
-	} else {
-		// Get a fixed-size buffer from the pool to save on allocations.
-		bp := pool.Get().(*[]byte)
-		defer pool.Put(bp)
-		buf = *bp
-	}
+	// Reuse a fixed-size buffer from the pool to avoid per-file allocations.
+	bp := pool.Get().(*[]byte)
+	defer pool.Put(bp)
+	buf := *bp
 
 	// Open the file.
 	f, err := a.Filesystem.unixFS.OpenFileat(dirfd, name, ufs.O_RDONLY, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return errors.WrapIff(err, "failed to open '%s' for copying", header.Name)

@@ -116,7 +116,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 
 		if streamErr != nil {
 			_ = mp.Close()
-			errChan <- errors.New("failed to stream archive to pipe")
+			errChan <- fmt.Errorf("failed to stream archive to pipe: %w", streamErr)
 			return
 		}
 		t.Log().Debug("finished streaming archive to pipe")

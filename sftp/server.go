@@ -222,7 +222,7 @@ func configuredLimits(cfg config.SftpConfiguration) connectionLimits {
 // SFTP connections. This will automatically generate an ED25519 key if one does
 // not already exist on the system for host key verification purposes.
 func (c *SFTPServer) Run() error {
-	if _, err := os.Stat(c.PrivateKeyPath()); os.IsNotExist(err) {
+	if _, err := os.Stat(c.PrivateKeyPath()); errors.Is(err, os.ErrNotExist) {
 		if err := c.generateED25519PrivateKey(); err != nil {
 			return err
 		}
@@ -519,16 +519,17 @@ func (c *SFTPServer) generateED25519PrivateKey() error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	defer o.Close()
 
 	b, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
+		_ = o.Close()
 		return errors.Wrap(err, "sftp: failed to marshal private key into bytes")
 	}
 	if err := pem.Encode(o, &pem.Block{Type: "PRIVATE KEY", Bytes: b}); err != nil {
+		_ = o.Close()
 		return errors.Wrap(err, "sftp: failed to write ED25519 private key to disk")
 	}
-	return nil
+	return errors.Wrap(o.Close(), "sftp: failed to close ED25519 private key file")
 }
 
 func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.SftpAuthRequestType, p string) (*ssh.Permissions, error) {
@@ -552,7 +553,8 @@ func (c *SFTPServer) makeCredentialsRequest(conn ssh.ConnMetadata, t remote.Sftp
 
 	resp, err := c.manager.Client().ValidateSftpCredentials(context.Background(), request)
 	if err != nil {
-		if _, ok := err.(*remote.SftpInvalidCredentialsError); ok {
+		var invalidCreds *remote.SftpInvalidCredentialsError
+		if errors.As(err, &invalidCreds) {
 			logger.Warn("failed to validate user credentials (invalid username or password)")
 		} else {
 			logger.WithField("error", err).Error("encountered an error while trying to validate user credentials")

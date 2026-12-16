@@ -247,7 +247,7 @@ func (f *ConfigurationFile) LookupConfigurationValue(cfr ConfigurationFileReplac
 	// calling function.
 	match, dataType, _, err := jsonparser.Get(f.configuration, path...)
 	if err != nil {
-		if err != jsonparser.KeyPathNotFoundError {
+		if !errors.Is(err, jsonparser.KeyPathNotFoundError) {
 			return string(match), err
 		}
 

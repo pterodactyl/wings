@@ -185,8 +185,9 @@ func (c *client) request(ctx context.Context, method, path string, body *bytes.B
 		return nil
 	}, c.backoff(ctx))
 	if err != nil {
-		if v, ok := err.(*backoff.PermanentError); ok {
-			return nil, v.Unwrap()
+		var permanent *backoff.PermanentError
+		if errors.As(err, &permanent) {
+			return nil, permanent.Unwrap()
 		}
 		return nil, err
 	}

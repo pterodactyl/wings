@@ -67,7 +67,7 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 			fmt.Println("Aborting process; a configuration file already exists for this node.")
 			os.Exit(1)
 		}
-	} else if err != nil && !os.IsNotExist(err) {
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		panic(err)
 	}
 
@@ -117,7 +117,7 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 	}
 
 	if err := survey.Ask(questions, &configureArgs); err != nil {
-		if err == terminal.InterruptErr {
+		if errors.Is(err, terminal.InterruptErr) {
 			return
 		}
 

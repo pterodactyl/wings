@@ -1,6 +1,7 @@
 package system
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -50,10 +51,7 @@ func (p *SinkPool) Off(c chan []byte) {
 		// We need to maintain the order of the sinks in the slice we're tracking,
 		// so shift everything to the left, rather than changing the order of the
 		// elements.
-		copy(sinks[i:], sinks[i+1:])
-		sinks[len(sinks)-1] = nil
-		sinks = sinks[:len(sinks)-1]
-		p.sinks = sinks
+		p.sinks = slices.Delete(sinks, i, i+1)
 
 		// Avoid a panic if the sink channel is nil at this point.
 		if c != nil {

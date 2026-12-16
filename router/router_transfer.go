@@ -78,8 +78,8 @@ func postTransfers(c *gin.Context) {
 			return
 		}
 
-		// TODO: should this use the request context?
-		trnsfr = transfer.New(c, nil)
+		trnsfr = transfer.New(c.Request.Context(), nil)
+		defer trnsfr.Cancel()
 
 		ctx, cancel = context.WithCancel(trnsfr.Context())
 		defer cancel()
@@ -157,7 +157,7 @@ out:
 			break out
 		default:
 			p, err := mr.NextPart()
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break out
 			}
 			if err != nil {
@@ -271,7 +271,7 @@ func completeIncomingTransfer(manager *server.Manager, trnsfr *transfer.Transfer
 		if err := trnsfr.Server.Environment.Destroy(); err != nil {
 			trnsfr.Log().WithError(err).Warn("failed to remove server environment")
 		}
-		if err := os.RemoveAll(trnsfr.Server.Filesystem().Path()); err != nil && !os.IsNotExist(err) {
+		if err := os.RemoveAll(trnsfr.Server.Filesystem().Path()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			trnsfr.Log().WithError(err).Warn("failed to delete local server files")
 		}
 	}

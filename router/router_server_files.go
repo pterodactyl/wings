@@ -336,9 +336,10 @@ func postServerPullRemoteFile(c *gin.Context) {
 
 	u, err := url.Parse(data.URL)
 	if err != nil {
-		if e, ok := err.(*url.Error); ok {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"error": "An error occurred while parsing that URL: " + e.Err.Error(),
+				"error": "An error occurred while parsing that URL: " + urlErr.Err.Error(),
 			})
 			return
 		}

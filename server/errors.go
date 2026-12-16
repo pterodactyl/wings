@@ -19,9 +19,8 @@ func (e *crashTooFrequent) Error() string {
 }
 
 func IsTooFrequentCrashError(err error) bool {
-	_, ok := err.(*crashTooFrequent)
-
-	return ok
+	var target *crashTooFrequent
+	return errors.As(err, &target)
 }
 
 type serverDoesNotExist struct{}
@@ -31,7 +30,6 @@ func (e *serverDoesNotExist) Error() string {
 }
 
 func IsServerDoesNotExistError(err error) bool {
-	_, ok := err.(*serverDoesNotExist)
-
-	return ok
+	var target *serverDoesNotExist
+	return errors.As(err, &target)
 }

@@ -74,6 +74,7 @@ func postServerTransfer(c *gin.Context) {
 	// Create a new transfer instance for this server.
 	trnsfr := transfer.New(context.Background(), s)
 	if !transfer.Outgoing().Add(trnsfr) {
+		trnsfr.Cancel()
 		s.SetTransferring(false)
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
 			"error": "A transfer is already in progress for this server.",
@@ -82,12 +83,13 @@ func postServerTransfer(c *gin.Context) {
 	}
 
 	go func() {
+		defer trnsfr.Cancel()
 		defer transfer.Outgoing().Remove(trnsfr)
 
 		if _, err := trnsfr.PushArchiveToTarget(data.URL, data.Token); err != nil {
 			notifyPanelOfFailure()
 
-			if err == context.Canceled {
+			if errors.Is(err, context.Canceled) {
 				trnsfr.Log().Debug("canceled")
 				trnsfr.SendMessage("Canceled.")
 				return

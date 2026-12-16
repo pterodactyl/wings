@@ -66,8 +66,20 @@ func getServerWebsocket(maxConnections int, authTimeout time.Duration) gin.Handl
 }
 
 func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.Duration) {
-	manager := middleware.ExtractManager(c)
-	s, _ := manager.Get(c.Param("server"))
+	var s *server.Server
+	if v, ok := c.Get("server"); ok {
+		s, _ = v.(*server.Server)
+	}
+	if s == nil {
+		var ok bool
+		s, ok = middleware.ExtractManager(c).Get(c.Param("server"))
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+				"error": "The requested resource does not exist on this instance.",
+			})
+			return
+		}
+	}
 
 	// Limit the total number of authenticated websockets that can be open at any one
 	// time for a server instance. This applies across all users connected to the server,

@@ -62,7 +62,8 @@ func removeAll(fs unixFS, path string) error {
 	defer parent.Close()
 
 	if err := removeAllFrom(fs, parent, base); err != nil {
-		if pathErr, ok := err.(*PathError); ok {
+		var pathErr *PathError
+		if errors.As(err, &pathErr) {
 			pathErr.Path = parentDir + string(os.PathSeparator) + pathErr.Path
 			err = convertErrorType(pathErr)
 		} else {
@@ -99,7 +100,8 @@ func removeContents(fs unixFS, path string) error {
 	defer parent.Close()
 
 	if err := removeContentsFrom(fs, parent, base); err != nil {
-		if pathErr, ok := err.(*PathError); ok {
+		var pathErr *PathError
+		if errors.As(err, &pathErr) {
 			pathErr.Path = parentDir + string(os.PathSeparator) + pathErr.Path
 			err = convertErrorType(pathErr)
 		} else {
@@ -135,7 +137,7 @@ func removeContentsFrom(fs unixFS, parent File, base string) error {
 
 			names, readErr := file.Readdirnames(reqSize)
 			// Errors other than EOF should stop us from continuing.
-			if readErr != nil && readErr != io.EOF {
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				_ = file.Close()
 				if errors.Is(readErr, ErrNotExist) {
 					return nil
@@ -147,7 +149,8 @@ func removeContentsFrom(fs unixFS, parent File, base string) error {
 			for _, name := range names {
 				err := removeAllFrom(fs, file, name)
 				if err != nil {
-					if pathErr, ok := err.(*PathError); ok {
+					var pathErr *PathError
+					if errors.As(err, &pathErr) {
 						pathErr.Path = base + string(os.PathSeparator) + pathErr.Path
 					}
 					numErr++

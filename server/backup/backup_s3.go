@@ -130,7 +130,7 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 	s.log().WithField("size", size).Debug("got size of backup")
 
 	s.log().Debug("attempting to get S3 upload urls from Panel...")
-	urls, err := s.client.GetBackupRemoteUploadURLs(context.Background(), s.Backup.Uuid, size)
+	urls, err := s.client.GetBackupRemoteUploadURLs(ctx, s.Backup.Uuid, size)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +231,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
 				return backoff.Permanent(errors.Wrap(err, "backup: failed to rewind S3 part"))
 			}
-			body = Reader{Reader: io.LimitReader(seeker, size)}
+			body = io.NopCloser(io.LimitReader(seeker, size))
 		} else {
 			body = io.NopCloser(bytes.NewReader(buffered))
 		}
@@ -273,20 +273,11 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 		return nil
 	}, fu.backoff(ctx))
 	if err != nil {
-		if v, ok := err.(*backoff.PermanentError); ok {
-			return "", v.Unwrap()
+		var permanent *backoff.PermanentError
+		if errors.As(err, &permanent) {
+			return "", permanent.Unwrap()
 		}
 		return "", err
 	}
 	return etag, nil
-}
-
-// Reader provides a wrapper around an existing io.Reader
-// but implements io.Closer in order to satisfy an io.ReadCloser.
-type Reader struct {
-	io.Reader
-}
-
-func (Reader) Close() error {
-	return nil
 }

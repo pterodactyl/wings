@@ -3,8 +3,9 @@ package config
 import (
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -282,13 +283,7 @@ func (o Overhead) GetMultiplier(memoryLimit int64) float64 {
 
 	// This plucks the keys of the Multipliers map, so they can be sorted from
 	// smallest to largest in order to correctly apply the proper multiplier.
-	i := 0
-	multipliers := make([]int, len(o.Multipliers))
-	for k := range o.Multipliers {
-		multipliers[i] = k
-		i++
-	}
-	sort.Ints(multipliers)
+	multipliers := slices.Sorted(maps.Keys(o.Multipliers))
 
 	// Loop through the memory values in order (smallest to largest)
 	for _, m := range multipliers {

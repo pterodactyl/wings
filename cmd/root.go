@@ -71,7 +71,10 @@ var versionCommand = &cobra.Command{
 }
 
 func Execute() {
-	if err := rootCommand.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := rootCommand.ExecuteContext(ctx); err != nil {
 		log2.Fatalf("failed to execute command: %s", err)
 	}
 }
@@ -98,11 +101,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	log.Debug("running in debug mode")
 	log.WithField("config_file", configPath).Info("loading configuration from file")
 
-	if ok, _ := cmd.Flags().GetBool("ignore-certificate-errors"); ok {
+	ignoreCertErrors, _ := cmd.Flags().GetBool("ignore-certificate-errors")
+	if ignoreCertErrors {
 		log.Warn("running with --ignore-certificate-errors: TLS certificate host chains and name will not be verified")
-		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // opt-in via --ignore-certificate-errors
-		}
 	}
 
 	if err := config.ConfigureTimezone(); err != nil {
@@ -133,12 +134,20 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 
 	t := config.Get().Token
+	panelHTTPClient := &http.Client{
+		Timeout: time.Second * time.Duration(config.Get().RemoteQuery.Timeout),
+	}
+	if ignoreCertErrors {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // opt-in via --ignore-certificate-errors
+		}
+		panelHTTPClient.Transport = transport
+	}
 	pclient := remote.New(
 		config.Get().PanelLocation,
 		remote.WithCredentials(t.ID, t.Token),
-		remote.WithHttpClient(&http.Client{
-			Timeout: time.Second * time.Duration(config.Get().RemoteQuery.Timeout),
-		}),
+		remote.WithHttpClient(panelHTTPClient),
 	)
 
 	if err := database.Initialize(); err != nil {
@@ -281,11 +290,12 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}
 	}()
 
-	if s, err := cron.Scheduler(cmd.Context(), manager); err != nil {
+	if scheduler, err := cron.Scheduler(cmd.Context(), manager); err != nil {
 		log.WithField("error", err).Fatal("failed to initialize cron system")
 	} else {
 		log.WithField("subsystem", "cron").Info("starting cron processes")
-		s.StartAsync()
+		scheduler.StartAsync()
+		defer scheduler.Stop()
 	}
 
 	httpConnections, sftpConnections := connectionLimits()
@@ -337,7 +347,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 
 	// Create a new HTTP server instance to handle inbound requests from the Panel
 	// and external clients.
-	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient), config.DefaultTLSConfig)
+	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient), config.DefaultTLSConfig.Clone())
 	listener, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		log.WithField("error", err).Fatal("failed to configure HTTP server")
@@ -347,9 +357,11 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	// Save the state of every server and stop serving requests when Wings is asked
 	// to stop. The servers themselves keep running, and are picked up again when
 	// Wings next starts.
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	go shutdownOnSignal(signals, manager, s)
+	go func() {
+		<-cmd.Context().Done()
+		log.Info("received shutdown signal, shutting down")
+		shutdownServer(manager, s)
+	}()
 
 	profile, _ := cmd.Flags().GetBool("pprof")
 	if profile {
@@ -415,6 +427,10 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *http.Server) {
 	sig := <-signals
 	log.WithField("signal", sig.String()).Info("received signal, shutting down")
+	shutdownServer(manager, srv)
+}
+
+func shutdownServer(manager *server.Manager, srv *http.Server) {
 	if err := manager.PersistStates(); err != nil {
 		log.WithField("error", err).Warn("failed to persist server states to disk")
 	}

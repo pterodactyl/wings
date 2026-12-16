@@ -30,7 +30,7 @@ func (s *Server) notifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, suc
 			return err
 		}
 
-		return errors.New(err.Error())
+		return err
 	}
 
 	return nil

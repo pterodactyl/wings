@@ -89,7 +89,7 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 		},
 	}
 	if err := survey.Ask(questions, &diagnosticsArgs); err != nil {
-		if err == terminal.InterruptErr {
+		if errors.Is(err, terminal.InterruptErr) {
 			return
 		}
 		panic(err)
