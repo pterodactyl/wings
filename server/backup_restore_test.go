@@ -216,3 +216,79 @@ func TestBackupReturnsNotifyErrorAndRemovesArchive(t *testing.T) {
 	_, statErr := os.Stat(filepath.Join(backupDir, restoreTestUUID+".tar.gz"))
 	assert.ErrorIs(t, statErr, os.ErrNotExist, "backup archive should be removed when Panel notification fails")
 }
+
+func readArchiveEntries(t *testing.T, archivePath string) map[string]string {
+	t.Helper()
+
+	f, err := os.Open(archivePath)
+	require.NoError(t, err)
+	defer f.Close()
+
+	gz, err := gzip.NewReader(f)
+	require.NoError(t, err)
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	entries := make(map[string]string)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		if hdr.Typeflag == tar.TypeReg {
+			b, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			entries[hdr.Name] = string(b)
+		}
+	}
+	return entries
+}
+
+func TestBackupRespectsPteroignoreAndIgnoresSymlinkOrOversized(t *testing.T) {
+	t.Run("excludes files matching .pteroignore", func(t *testing.T) {
+		s, _, root := newRestoreTestServer(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "logs"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".pteroignore"), []byte("logs/\n*.tmp\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "scratch.tmp"), []byte("tmp"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "logs", "latest.log"), []byte("log"), 0o644))
+
+		b := backup.NewLocal(s.client, restoreTestUUID, "")
+		require.NoError(t, s.Backup(b))
+
+		entries := readArchiveEntries(t, b.Path())
+		assert.Equal(t, "keep", entries["keep.txt"])
+		assert.NotContains(t, entries, "scratch.tmp")
+		assert.NotContains(t, entries, "logs/latest.log")
+	})
+
+	t.Run("ignores symlinked .pteroignore", func(t *testing.T) {
+		s, _, root := newRestoreTestServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(root, "target.txt"), []byte("keep.txt\n"), 0o644))
+		require.NoError(t, os.Symlink("target.txt", filepath.Join(root, ".pteroignore")))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "keep.txt"), []byte("important"), 0o644))
+
+		ignored, _ := s.getServerwideIgnoredFiles()
+		assert.Empty(t, ignored, "symlinked .pteroignore must not be read")
+
+		b := backup.NewLocal(s.client, restoreTestUUID, "")
+		require.NoError(t, s.Backup(b))
+
+		entries := readArchiveEntries(t, b.Path())
+		assert.Equal(t, "important", entries["keep.txt"])
+	})
+
+	t.Run("ignores oversized .pteroignore", func(t *testing.T) {
+		s, _, root := newRestoreTestServer(t)
+		oversized := make([]byte, filesystem.MaxIgnoreLength+16)
+		for i := range oversized {
+			oversized[i] = 'a'
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".pteroignore"), oversized, 0o644))
+
+		ignored, err := s.getServerwideIgnoredFiles()
+		require.NoError(t, err)
+		assert.Empty(t, ignored)
+	})
+}

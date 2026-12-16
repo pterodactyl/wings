@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,6 +274,48 @@ func TestActivityPruningPreservesOtherServers(t *testing.T) {
 	var busyCount int64
 	require.NoError(t, database.Instance().Model(&models.Activity{}).Where("server = ?", testServerUuid).Count(&busyCount).Error)
 	assert.Equal(t, int64(20), busyCount)
+}
+
+type flakyActivityClient struct {
+	remote.Client
+	failNext atomic.Bool
+}
+
+func (c *flakyActivityClient) SendActivityLogs(ctx context.Context, activity []models.Activity) error {
+	if c.failNext.Load() {
+		return errors.New("panel temporarily unreachable")
+	}
+	return c.Client.SendActivityLogs(ctx, activity)
+}
+
+func TestActivityDeliveryRetainsRowsOnTransientError(t *testing.T) {
+	setupDatabase(t)
+	panel := &fakePanel{}
+	srv := httptest.NewServer(panel)
+	t.Cleanup(srv.Close)
+
+	client := &flakyActivityClient{Client: remote.New(srv.URL)}
+	client.failNext.Store(true)
+	ac := activityCron{
+		mu:      system.NewAtomicBool(false),
+		manager: server.NewEmptyManager(client),
+		max:     100,
+	}
+
+	insertActivity(t, "server:console.command", validIP, "say one")
+	insertActivity(t, "server:console.command", validIP, "say two")
+	insertActivity(t, "server:console.command", validIP, "say three")
+
+	// Transient errors must retain unsent rows in SQLite for retry.
+	require.Error(t, ac.Run(context.Background()))
+	assert.Equal(t, int64(3), storedActivity(t))
+	assert.Empty(t, panel.deliveredIPs())
+
+	// Once the Panel recovers, the retained rows are delivered and cleared.
+	client.failNext.Store(false)
+	require.NoError(t, ac.Run(context.Background()))
+	assert.Len(t, panel.deliveredIPs(), 3)
+	assert.Zero(t, storedActivity(t))
 }
 
 func insertMany(t *testing.T, n int, event models.Event, meta models.ActivityMeta) {

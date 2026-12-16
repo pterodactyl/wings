@@ -303,3 +303,43 @@ func TestDeleteTransferForUnknownServer(t *testing.T) {
 
 	assert.Equal(t, http.StatusConflict, w.Code)
 }
+
+func TestDeleteTransferCancelsInFlightReceive(t *testing.T) {
+	h := newTransferHarness(t, &transferTestPanel{})
+	s := h.seedServer()
+	tr := h.startInFlightReceive(s)
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/transfers/"+transferTestUUID, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	w := httptest.NewRecorder()
+	h.router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusAccepted, w.Code)
+	assert.ErrorIs(t, tr.Context().Err(), context.Canceled)
+}
+
+func TestPostTransfersRejectsMissingAuthAndWrongScope(t *testing.T) {
+	h := newTransferHarness(t, &transferTestPanel{})
+
+	// Missing Authorization header returns 401.
+	req := httptest.NewRequest(http.MethodPost, "/api/transfers", nil)
+	w := httptest.NewRecorder()
+	h.router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Valid JWT with wrong scope returns 403.
+	wrongScope, err := jwt.Sign(tokens.TransferPayload{
+		Payload: jwt.Payload{
+			Subject:        transferTestUUID,
+			ExpirationTime: jwt.NumericDate(time.Now().Add(15 * time.Minute)),
+		},
+		Scoped: tokens.Scoped{Scope: string(tokens.BackupDownload)},
+	}, config.GetJwtAlgorithm())
+	require.NoError(t, err)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/transfers", nil)
+	req.Header.Set("Authorization", "Bearer "+string(wrongScope))
+	w = httptest.NewRecorder()
+	h.router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+}
