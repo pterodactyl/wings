@@ -39,6 +39,7 @@ type Filesystem struct {
 	lookupMu          sync.Mutex
 	lastLookupTime    *usageLookupTime
 	lookupInProgress  atomic.Bool
+	walkFailed        atomic.Bool
 	diskCheckInterval time.Duration
 	denylist          *ignore.GitIgnore
 

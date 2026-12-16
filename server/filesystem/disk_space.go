@@ -1,14 +1,13 @@
 package filesystem
 
 import (
-	"golang.org/x/sys/unix"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
+	"golang.org/x/sys/unix"
 
 	"github.com/pterodactyl/wings/internal/ufs"
 )
@@ -79,6 +78,10 @@ func (fs *Filesystem) HasSpaceAvailable(allowStaleValue bool) bool {
 	// to calculate the disk usage and always return true.
 	if fs.MaxDisk() == 0 {
 		return true
+	}
+
+	if err != nil || fs.walkFailed.Load() {
+		return false
 	}
 
 	return size <= fs.MaxDisk()
@@ -189,6 +192,7 @@ func (fs *Filesystem) walkDiskUsage() (int64, error) {
 		// never lower the usage because of one.
 		usage = max(usage, fs.unixFS.Usage())
 	}
+	fs.walkFailed.Store(err != nil)
 	fs.unixFS.SetUsage(usage)
 	fs.walking = false
 	fs.mu.Unlock()
@@ -204,7 +208,7 @@ func (fs *Filesystem) DirectorySize(root string) (int64, error) {
 		return 0, err
 	}
 
-	var hardLinks []uint64
+	hardLinks := make(map[uint64]struct{})
 
 	var size atomic.Int64
 	err = fs.unixFS.WalkDirat(dirfd, name, func(dirfd int, name, _ string, d ufs.DirEntry, err error) error {
@@ -229,18 +233,18 @@ func (fs *Filesystem) DirectorySize(root string) (int64, error) {
 			return errors.Wrap(err, "lstatat err")
 		}
 
-		var sysFileInfo = info.Sys().(*unix.Stat_t)
+		sysFileInfo := info.Sys().(*unix.Stat_t)
 		if sysFileInfo.Nlink > 1 {
 			// Hard links have the same inode number
-			if slices.Contains(hardLinks, sysFileInfo.Ino) {
+			if _, seen := hardLinks[sysFileInfo.Ino]; seen {
 				// Don't add hard links size twice
 				return nil
-			} else {
-				hardLinks = append(hardLinks, sysFileInfo.Ino)
 			}
+			hardLinks[sysFileInfo.Ino] = struct{}{}
 		}
 
-		size.Add(info.Size())
+		allocated := sysFileInfo.Blocks * 512
+		size.Add(max(info.Size(), allocated))
 		return nil
 	})
 	return size.Load(), errors.WrapIf(err, "server/filesystem: directorysize: failed to walk directory")

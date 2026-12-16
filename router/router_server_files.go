@@ -2,7 +2,6 @@ package router
 
 import (
 	"bufio"
-	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -104,6 +103,14 @@ type renameFile struct {
 	From string `json:"from"`
 }
 
+const (
+	// maxBatchFileEntries caps the number of file entries processed in a single
+	// batch rename, delete, or chmod request.
+	maxBatchFileEntries = 1000
+	// maxBatchFileWorkers bounds concurrent goroutines used by batch file ops.
+	maxBatchFileWorkers = 8
+)
+
 // Renames (or moves) files for a server.
 func putServerRenameFiles(c *gin.Context) {
 	s := ExtractServer(c)
@@ -123,8 +130,15 @@ func putServerRenameFiles(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
 	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 	// Loop over the array of files passed in and perform the move or rename action against each.
 	for _, p := range data.Files {
 		pf := path.Join(data.Root, p.From)
@@ -215,8 +229,15 @@ func postServerDeleteFiles(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
-	g, ctx := errgroup.WithContext(context.Background())
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 
 	// Loop over the array of files passed in and delete them. If any of the file deletions
 	// fail just abort the process entirely.
@@ -487,7 +508,7 @@ func postServerDecompressFiles(c *gin.Context) {
 	s := middleware.ExtractServer(c)
 	lg := middleware.ExtractLogger(c).WithFields(log.Fields{"root_path": data.RootPath, "file": data.File})
 	lg.Debug("checking if space is available for file decompression")
-	err := s.Filesystem().SpaceAvailableForDecompression(context.Background(), data.RootPath, data.File)
+	err := s.Filesystem().SpaceAvailableForDecompression(c.Request.Context(), data.RootPath, data.File)
 	if err != nil {
 		if filesystem.IsErrorCode(err, filesystem.ErrCodeUnknownArchive) {
 			lg.WithField("error", err).Warn("failed to decompress file: unknown archive format")
@@ -499,7 +520,7 @@ func postServerDecompressFiles(c *gin.Context) {
 	}
 
 	lg.Info("starting file decompression")
-	if err := s.Filesystem().DecompressFile(context.Background(), data.RootPath, data.File); err != nil {
+	if err := s.Filesystem().DecompressFile(c.Request.Context(), data.RootPath, data.File); err != nil {
 		// If the file is busy for some reason just return a nicer error to the user since there is not
 		// much we specifically can do. They'll need to stop the running server process in order to overwrite
 		// a file like this.
@@ -542,8 +563,15 @@ func postServerChmodFile(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
-	g, ctx := errgroup.WithContext(context.Background())
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 
 	// Loop over the array of files passed in and perform the move or rename action against each.
 	for _, p := range data.Files {

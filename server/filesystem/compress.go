@@ -119,7 +119,7 @@ func (fs *Filesystem) SpaceAvailableForDecompression(ctx context.Context, dir st
 			return ctx.Err()
 		default:
 		}
-		if len(name) > maxArchiveEntryNameLength {
+		if len(name) > maxArchiveEntryNameLength || len(filepath.Join(dir, name)) > maxArchiveEntryNameLength {
 			return errors.New("filesystem: archive contains an entry with a name that is too long")
 		}
 		if n <= 0 {
@@ -270,7 +270,16 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 
 	// Decompress and extract archive
 	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(f.NameInArchive) > maxArchiveEntryNameLength {
+			return errors.New("filesystem: archive contains an entry with a name that is too long")
+		}
 		p := filepath.Join(opts.Directory, f.NameInArchive)
+		if len(p) > maxArchiveEntryNameLength {
+			return errors.New("filesystem: archive contains an entry with a name that is too long")
+		}
 		// If it is ignored, just don't do anything with the entry and skip over it.
 		if !opts.KeepDenylist {
 			if err := fs.IsIgnored(p); err != nil {

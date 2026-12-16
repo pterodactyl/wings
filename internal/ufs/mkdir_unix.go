@@ -10,7 +10,11 @@
 
 package ufs
 
-import "errors"
+import (
+	"errors"
+
+	"golang.org/x/sys/unix"
+)
 
 // mkdirAll is a recursive Mkdir implementation that properly handles symlinks.
 //
@@ -18,6 +22,10 @@ import "errors"
 // callers can act on exactly the paths that were new (for example to change
 // their ownership). Directories that already existed are not included.
 func (fs *UnixFS) mkdirAll(name string, mode FileMode) ([]string, error) {
+	if len(name) > maxPathLength {
+		return nil, &PathError{Op: "mkdir", Path: name, Err: unix.ENAMETOOLONG}
+	}
+
 	// Fast path: if we can tell whether path is a directory or file, stop with success or error.
 	dir, err := fs.Lstat(name)
 	if err == nil {
@@ -37,6 +45,9 @@ func (fs *UnixFS) mkdirAll(name string, mode FileMode) ([]string, error) {
 			return nil, nil
 		}
 		return nil, &PathError{Op: "mkdir", Path: name, Err: ErrNotDirectory}
+	}
+	if errors.Is(err, unix.ENAMETOOLONG) || errors.Is(err, ErrBadPathResolution) {
+		return nil, err
 	}
 
 	// Slow path: make sure parent exists and then call Mkdir for path.

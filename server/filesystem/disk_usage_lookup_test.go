@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // A walk that fails part of the way through has only counted some of the files,
@@ -48,4 +49,37 @@ func TestQueuedDiskUsageLookupUsesRefreshedCache(t *testing.T) {
 
 	require.NoError(t, <-done)
 	assert.Equal(t, int64(12345), fs.CachedUsage())
+}
+
+func TestDirectorySizeCountsAllocatedBlocks(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	p := filepath.Join(rfs.root, "server", "prealloc.bin")
+	f, err := os.Create(p)
+	require.NoError(t, err)
+	defer f.Close()
+
+	const allocSize = 1 << 20
+	if err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, allocSize); err != nil {
+		if err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+			t.Skipf("fallocate KEEP_SIZE unsupported on test filesystem: %v", err)
+		}
+		require.NoError(t, err)
+	}
+
+	size, err := fs.DirectorySize("/")
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, size, int64(allocSize))
+}
+
+func TestHasSpaceAvailableFailsClosedAfterWalkError(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	fs.SetDiskLimit(10 << 20)
+	require.NoError(t, os.RemoveAll(filepath.Join(rfs.root, "server")))
+
+	assert.False(t, fs.HasSpaceAvailable(false))
+	assert.False(t, fs.HasSpaceAvailable(true))
 }

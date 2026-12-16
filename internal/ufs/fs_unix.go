@@ -318,7 +318,7 @@ func (fs *UnixFS) ReadDir(path string) ([]DirEntry, error) {
 	defer func() {
 		_ = unix.Close(fd)
 	}()
-	return fs.readDir(fd, name, ".", nil)
+	return fs.readDir(fd, name, nil)
 }
 
 // RemoveStat is a combination of Stat and Remove, it is used to more
@@ -959,6 +959,9 @@ func (fs *UnixFS) safePath(path string) (dirfd int, file string, closeFd func(),
 	return
 }
 
+// maxPathLength matches Linux PATH_MAX and bounds relative path processing.
+const maxPathLength = 4096
+
 // unsafePath strips and joins the given path with the filesystem's base path,
 // cleaning the result. The cleaned path is then checked if it starts with the
 // filesystem's base path to obvious any obvious path traversal escapes. The
@@ -966,6 +969,14 @@ func (fs *UnixFS) safePath(path string) (dirfd int, file string, closeFd func(),
 // filesystem's base path, additional checks are required to safely use paths
 // returned by this function.
 func (fs *UnixFS) unsafePath(path string) (string, error) {
+	if len(path) > maxPathLength {
+		return "", &PathError{
+			Op:   "safePath",
+			Path: path,
+			Err:  unix.ENAMETOOLONG,
+		}
+	}
+
 	// Calling filepath.Clean on the path will resolve it to it's absolute path,
 	// removing any path traversal arguments (such as ..), leaving us with an
 	// absolute path we can then use.
@@ -982,6 +993,13 @@ func (fs *UnixFS) unsafePath(path string) (string, error) {
 		//
 		// First trim the BasePath, then trim any leading slashes.
 		r = strings.TrimPrefix(strings.TrimPrefix(r, fs.basePath), "/")
+		if len(r) > maxPathLength {
+			return "", &PathError{
+				Op:   "safePath",
+				Path: path,
+				Err:  unix.ENAMETOOLONG,
+			}
+		}
 		// If the path is empty then return "." as the path is pointing to the
 		// root.
 		if r == "" {

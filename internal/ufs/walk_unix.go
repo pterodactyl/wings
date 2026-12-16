@@ -8,15 +8,22 @@ package ufs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	iofs "io/fs"
 	"os"
-	"path"
 	"reflect"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+// ErrWalkDepthExceeded is returned when WalkDirat encounters a directory tree
+// deeper than maxWalkDepth.
+var ErrWalkDepthExceeded = errors.New("ufs: directory walk exceeded maximum depth")
+
+// maxWalkDepth bounds recursion depth and open file descriptors during WalkDirat.
+var maxWalkDepth = 128
 
 type WalkDiratFunc func(dirfd int, name, relative string, d DirEntry, err error) error
 
@@ -26,7 +33,8 @@ func (fs *UnixFS) WalkDirat(dirfd int, name string, fn WalkDiratFunc) error {
 		err = fn(dirfd, name, ".", nil, err)
 	} else {
 		b := newScratchBuffer()
-		err = fs.walkDir(b, dirfd, name, ".", iofs.FileInfoToDirEntry(info), fn)
+		var pathBuf []byte
+		err = fs.walkDir(b, &pathBuf, 0, dirfd, name, iofs.FileInfoToDirEntry(info), fn)
 	}
 	if err == SkipDir || err == SkipAll {
 		return nil
@@ -34,11 +42,23 @@ func (fs *UnixFS) WalkDirat(dirfd int, name string, fn WalkDiratFunc) error {
 	return err
 }
 
-func (fs *UnixFS) walkDir(b []byte, parentfd int, name, relative string, d DirEntry, walkDirFn WalkDiratFunc) error {
-	if err := walkDirFn(parentfd, name, relative, d, nil); err != nil || !d.IsDir() {
+func (fs *UnixFS) walkDir(b []byte, pathBuf *[]byte, depth int, parentfd int, name string, d DirEntry, walkDirFn WalkDiratFunc) error {
+	rel := "."
+	if len(*pathBuf) > 0 {
+		rel = string(*pathBuf)
+	}
+	if err := walkDirFn(parentfd, name, rel, d, nil); err != nil || !d.IsDir() {
 		if err == SkipDir && d.IsDir() {
 			// Successfully skipped directory.
 			err = nil
+		}
+		return err
+	}
+
+	if depth >= maxWalkDepth {
+		err := walkDirFn(parentfd, name, rel, d, ErrWalkDepthExceeded)
+		if err == SkipDir {
+			return nil
 		}
 		return err
 	}
@@ -50,17 +70,17 @@ func (fs *UnixFS) walkDir(b []byte, parentfd int, name, relative string, d DirEn
 	if err != nil {
 		// Report the error to the callback, the same as a failed read below, so
 		// that it can decide whether to continue.
-		err = walkDirFn(parentfd, name, relative, d, err)
+		err = walkDirFn(parentfd, name, rel, d, err)
 		if err == SkipDir && d.IsDir() {
 			err = nil
 		}
 		return err
 	}
 
-	dirs, err := fs.readDir(dirfd, name, relative, b)
+	dirs, err := fs.readDir(dirfd, name, b)
 	if err != nil {
 		// Second call, to report ReadDir error.
-		err = walkDirFn(dirfd, name, relative, d, err)
+		err = walkDirFn(dirfd, name, rel, d, err)
 		if err != nil {
 			if err == SkipDir && d.IsDir() {
 				err = nil
@@ -69,22 +89,18 @@ func (fs *UnixFS) walkDir(b []byte, parentfd int, name, relative string, d DirEn
 		}
 	}
 
+	// Allow rel to be garbage collected before descending deeper.
+	rel = ""
+	prevLen := len(*pathBuf)
 	for _, d1 := range dirs {
-		name := d1.Name()
-		// This fancy logic ensures that if we start walking from a subdirectory
-		// that we don't make the path relative to the root of the filesystem.
-		//
-		// For example, if we walk from the root of a filesystem, relative would
-		// be "." and path.Join would end up just returning name. But if relative
-		// was a subdirectory, relative could be "dir" and path.Join would make
-		// it "dir/child" even though we are walking starting at dir.
-		var rel string
-		if relative == "." {
-			rel = name
-		} else {
-			rel = path.Join(relative, name)
+		childName := d1.Name()
+		if prevLen > 0 {
+			*pathBuf = append(*pathBuf, '/')
 		}
-		if err := fs.walkDir(b, dirfd, name, rel, d1, walkDirFn); err != nil {
+		*pathBuf = append(*pathBuf, childName...)
+		err := fs.walkDir(b, pathBuf, depth+1, dirfd, childName, d1, walkDirFn)
+		*pathBuf = (*pathBuf)[:prevLen]
+		if err != nil {
 			if err == SkipDir {
 				break
 			}
@@ -109,7 +125,7 @@ func ReadDirMap[T any](fs *UnixFS, path string, fn func(DirEntry) (T, error)) ([
 	}
 	defer unix.Close(fd)
 
-	entries, err := fs.readDir(fd, ".", path, nil)
+	entries, err := fs.readDir(fd, ".", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +232,7 @@ func newScratchBuffer() []byte {
 	return make([]byte, minimumScratchBufferSize)
 }
 
-func (fs *UnixFS) readDir(fd int, name, relative string, b []byte) ([]DirEntry, error) {
+func (fs *UnixFS) readDir(fd int, name string, b []byte) ([]DirEntry, error) {
 	scratchBuffer := b
 	if scratchBuffer == nil || len(scratchBuffer) < minimumScratchBufferSize {
 		scratchBuffer = newScratchBuffer()
@@ -263,13 +279,7 @@ func (fs *UnixFS) readDir(fd int, name, relative string, b []byte) ([]DirEntry, 
 		if err != nil {
 			return nil, err
 		}
-		var rel string
-		if relative == "." {
-			rel = name
-		} else {
-			rel = path.Join(relative, childName)
-		}
-		entries = append(entries, &dirent{dirfd: fd, name: childName, path: rel, modeType: mt, fs: fs})
+		entries = append(entries, &dirent{dirfd: fd, name: childName, modeType: mt, fs: fs})
 	}
 }
 
@@ -278,7 +288,6 @@ func (fs *UnixFS) readDir(fd int, name, relative string, b []byte) ([]DirEntry, 
 type dirent struct {
 	dirfd    int
 	name     string
-	path     string
 	modeType FileMode
 
 	fs *UnixFS
