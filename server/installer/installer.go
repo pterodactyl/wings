@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"emperror.dev/errors"
-	"github.com/asaskevich/govalidator"
+	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server"
@@ -24,7 +24,7 @@ type ServerDetails struct {
 // have been passed along in the request. This should be manually run before
 // calling Execute().
 func New(ctx context.Context, manager *server.Manager, details ServerDetails) (*Installer, error) {
-	if !govalidator.IsUUIDv4(details.UUID) {
+	if u, err := uuid.Parse(details.UUID); err != nil || u.Version() != 4 {
 		return nil, NewValidationError("uuid provided was not in a valid format")
 	}
 

@@ -14,8 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AlecAivazis/survey/v2"
-	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/apex/log"
 	"github.com/docker/docker/api/types"
 	dockersystem "github.com/docker/docker/api/types/system"
@@ -70,26 +68,22 @@ func newDiagnosticsCommand() *cobra.Command {
 // - running docker containers
 // - logs
 func diagnosticsCmdRun(*cobra.Command, []string) {
-	questions := []*survey.Question{
-		{
-			Name:   "IncludeEndpoints",
-			Prompt: &survey.Confirm{Message: "Do you want to include endpoints (i.e. the FQDN/IP of your panel)?", Default: false},
-		},
-		{
-			Name:   "IncludeLogs",
-			Prompt: &survey.Confirm{Message: "Do you want to include the latest logs?", Default: true},
-		},
-		{
-			Name: "ReviewBeforeUpload",
-			Prompt: &survey.Confirm{
-				Message: "Do you want to review the collected data before uploading to " + diagnosticsArgs.HastebinURL + "?",
-				Help:    "The data, especially the logs, might contain sensitive information, so you should review it. You will be asked before anything is uploaded.",
-				Default: true,
-			},
-		},
+	reader := newPromptReader()
+	var err error
+	if diagnosticsArgs.IncludeEndpoints, err = promptConfirm(reader, "Do you want to include endpoints (i.e. the FQDN/IP of your panel)?", false); err != nil {
+		if errors.Is(err, errPromptAborted) {
+			return
+		}
+		panic(err)
 	}
-	if err := survey.Ask(questions, &diagnosticsArgs); err != nil {
-		if errors.Is(err, terminal.InterruptErr) {
+	if diagnosticsArgs.IncludeLogs, err = promptConfirm(reader, "Do you want to include the latest logs?", true); err != nil {
+		if errors.Is(err, errPromptAborted) {
+			return
+		}
+		panic(err)
+	}
+	if diagnosticsArgs.ReviewBeforeUpload, err = promptConfirm(reader, "Do you want to review the collected data before uploading to "+diagnosticsArgs.HastebinURL+"?", true); err != nil {
+		if errors.Is(err, errPromptAborted) {
 			return
 		}
 		panic(err)
@@ -182,8 +176,7 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 
 	// Always ask before uploading, since the report can contain sensitive
 	// information. A failed or interrupted prompt leaves upload false.
-	var upload bool
-	_ = survey.AskOne(&survey.Confirm{Message: "Upload to " + diagnosticsArgs.HastebinURL + "?", Default: false}, &upload)
+	upload, _ := promptConfirm(reader, "Upload to "+diagnosticsArgs.HastebinURL+"?", false)
 	if upload {
 		u, err := uploadToHastebin(diagnosticsArgs.HastebinURL, output.String())
 		if err == nil {

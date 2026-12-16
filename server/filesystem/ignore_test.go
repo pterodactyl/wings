@@ -5,84 +5,83 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIgnore(t *testing.T) {
-	g := Goblin(t)
-
-	g.Describe("ValidateIgnore", func() {
-		g.It("accepts a typical pattern list", func() {
-			g.Assert(ValidateIgnore("")).IsNil()
-			g.Assert(ValidateIgnore("# comment\n\nlogs/\n*.log\n**/cache/**\n!important.log\nworld (copy)/\r\n")).IsNil()
+	t.Run("ValidateIgnore", func(t *testing.T) {
+		t.Run("accepts a typical pattern list", func(t *testing.T) {
+			require.NoError(t, ValidateIgnore(""))
+			require.NoError(t, ValidateIgnore("# comment\n\nlogs/\n*.log\n**/cache/**\n!important.log\nworld (copy)/\r\n"))
 		})
 
-		g.It("rejects a list larger than the maximum length", func() {
-			g.Assert(ValidateIgnore(strings.Repeat("a", MaxIgnoreLength))).IsNil()
-			g.Assert(ValidateIgnore(strings.Repeat("a", MaxIgnoreLength+1))).IsNotNil()
+		t.Run("rejects a list larger than the maximum length", func(t *testing.T) {
+			require.NoError(t, ValidateIgnore(strings.Repeat("a", MaxIgnoreLength)))
+			require.Error(t, ValidateIgnore(strings.Repeat("a", MaxIgnoreLength+1)))
 		})
 
-		g.It("rejects a list with too many patterns", func() {
+		t.Run("rejects a list with too many patterns", func(t *testing.T) {
 			lines := make([]string, 0, MaxIgnorePatterns+1)
 			for i := 0; i < MaxIgnorePatterns; i++ {
 				lines = append(lines, "file")
 			}
-			g.Assert(ValidateIgnore(strings.Join(lines, "\n"))).IsNil()
+			require.NoError(t, ValidateIgnore(strings.Join(lines, "\n")))
 			lines = append(lines, "file")
-			g.Assert(ValidateIgnore(strings.Join(lines, "\n"))).IsNotNil()
+			require.Error(t, ValidateIgnore(strings.Join(lines, "\n")))
 		})
 
-		g.It("does not count blank lines or comments as patterns", func() {
+		t.Run("does not count blank lines or comments as patterns", func(t *testing.T) {
 			lines := make([]string, 0, MaxIgnorePatterns*3)
 			for i := 0; i < MaxIgnorePatterns; i++ {
 				lines = append(lines, "file", "", "# comment")
 			}
-			g.Assert(ValidateIgnore(strings.Join(lines, "\n"))).IsNil()
+			require.NoError(t, ValidateIgnore(strings.Join(lines, "\n")))
 		})
 
-		g.It("rejects a pattern with too many wildcards", func() {
-			g.Assert(ValidateIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards))).IsNil()
-			g.Assert(ValidateIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards+1))).IsNotNil()
+		t.Run("rejects a pattern with too many wildcards", func(t *testing.T) {
+			require.NoError(t, ValidateIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards)))
+			require.Error(t, ValidateIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards+1)))
 		})
 
-		g.It("does not count escaped wildcards", func() {
-			g.Assert(ValidateIgnore(strings.Repeat(`\*a`, MaxIgnorePatternWildcards+1))).IsNil()
+		t.Run("does not count escaped wildcards", func(t *testing.T) {
+			require.NoError(t, ValidateIgnore(strings.Repeat(`\*a`, MaxIgnorePatternWildcards+1)))
 		})
 	})
 
-	g.Describe("compileIgnore", func() {
-		g.It("matches paths containing metacharacters literally", func() {
+	t.Run("compileIgnore", func(t *testing.T) {
+		t.Run("matches paths containing metacharacters literally", func(t *testing.T) {
 			i, err := compileIgnore("world (copy)/\nc++/\n*.log\n!keep.log\n")
-			g.Assert(err).IsNil()
-			g.Assert(i.MatchesPath("world (copy)/level.dat")).IsTrue()
-			g.Assert(i.MatchesPath("world copy/level.dat")).IsFalse()
-			g.Assert(i.MatchesPath("c++/main.cpp")).IsTrue()
-			g.Assert(i.MatchesPath("logs/latest.log")).IsTrue()
-			g.Assert(i.MatchesPath("logs/keep.log")).IsFalse()
-			g.Assert(i.MatchesPath("server.jar")).IsFalse()
+			require.NoError(t, err)
+			assert.True(t, i.MatchesPath("world (copy)/level.dat"))
+			assert.False(t, i.MatchesPath("world copy/level.dat"))
+			assert.True(t, i.MatchesPath("c++/main.cpp"))
+			assert.True(t, i.MatchesPath("logs/latest.log"))
+			assert.False(t, i.MatchesPath("logs/keep.log"))
+			assert.False(t, i.MatchesPath("server.jar"))
 		})
 
-		g.It("does not expand repetition counts", func() {
+		t.Run("does not expand repetition counts", func(t *testing.T) {
 			i, err := compileIgnore("(a{100}){10}\n")
-			g.Assert(err).IsNil()
-			g.Assert(i.MatchesPath(strings.Repeat("a", 1000))).IsFalse()
-			g.Assert(i.MatchesPath("(a{100}){10}")).IsTrue()
+			require.NoError(t, err)
+			assert.False(t, i.MatchesPath(strings.Repeat("a", 1000)))
+			assert.True(t, i.MatchesPath("(a{100}){10}"))
 		})
 	})
 
-	g.Describe("ignoreMatchBudget", func() {
-		g.It("allows the base budget regardless of the file count", func() {
+	t.Run("ignoreMatchBudget", func(t *testing.T) {
+		t.Run("allows the base budget regardless of the file count", func(t *testing.T) {
 			b := &ignoreMatchBudget{base: 10 * time.Millisecond, perFile: time.Millisecond}
-			g.Assert(b.track(9 * time.Millisecond)).IsNil()
-			g.Assert(b.track(2 * time.Millisecond)).IsNotNil()
+			require.NoError(t, b.track(9*time.Millisecond))
+			require.Error(t, b.track(2*time.Millisecond))
 		})
 
-		g.It("scales the budget with the number of files evaluated", func() {
+		t.Run("scales the budget with the number of files evaluated", func(t *testing.T) {
 			b := &ignoreMatchBudget{base: 10 * time.Millisecond, perFile: time.Millisecond}
 			for n := 0; n < 100; n++ {
-				g.Assert(b.track(900 * time.Microsecond)).IsNil()
+				require.NoError(t, b.track(900*time.Microsecond))
 			}
-			g.Assert(b.track(20 * time.Millisecond)).IsNotNil()
+			require.Error(t, b.track(20*time.Millisecond))
 		})
 	})
 }

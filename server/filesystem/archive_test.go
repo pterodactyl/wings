@@ -9,120 +9,97 @@ import (
 	"strings"
 	"testing"
 
-	. "github.com/franela/goblin"
 	"github.com/mholt/archives"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestArchive_Stream(t *testing.T) {
-	g := Goblin(t)
 	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
 
-	g.Describe("Archive", func() {
-		g.AfterEach(func() {
-			// Reset the filesystem after each run.
-			_ = fs.TruncateRootDirectory()
-		})
+	t.Run("creates archive with intended files", func(t *testing.T) {
+		t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
 
-		g.It("creates archive with intended files", func() {
-			g.Assert(fs.CreateDirectory("test", "/")).IsNil()
-			g.Assert(fs.CreateDirectory("test2", "/")).IsNil()
+		require.NoError(t, fs.CreateDirectory("test", "/"))
+		require.NoError(t, fs.CreateDirectory("test2", "/"))
 
+		for _, p := range []string{"test/file.txt", "test2/file.txt", "test_file.txt", "test_file.txt.old"} {
 			r := strings.NewReader("hello, world!\n")
-			err := fs.Write("test/file.txt", r, r.Size(), 0o644)
-			g.Assert(err).IsNil()
+			require.NoError(t, fs.Write(p, r, r.Size(), 0o644))
+		}
 
-			r = strings.NewReader("hello, world!\n")
-			err = fs.Write("test2/file.txt", r, r.Size(), 0o644)
-			g.Assert(err).IsNil()
-
-			r = strings.NewReader("hello, world!\n")
-			err = fs.Write("test_file.txt", r, r.Size(), 0o644)
-			g.Assert(err).IsNil()
-
-			r = strings.NewReader("hello, world!\n")
-			err = fs.Write("test_file.txt.old", r, r.Size(), 0o644)
-			g.Assert(err).IsNil()
-
-			a := &Archive{
-				Filesystem: fs,
-				Files: []string{
-					"test",
-					"test_file.txt",
-				},
-			}
-
-			// Create the archive.
-			archivePath := filepath.Join(rfs.root, "archive.tar.gz")
-			g.Assert(a.Create(context.Background(), archivePath)).IsNil()
-
-			// Ensure the archive exists.
-			_, err = os.Stat(archivePath)
-			g.Assert(err).IsNil()
-
-			// Open the archive.
-			genericFs, err := archives.FileSystem(context.Background(), archivePath, nil)
-			g.Assert(err).IsNil()
-
-			// Assert that we are opening an archive.
-			afs, ok := genericFs.(iofs.ReadDirFS)
-			g.Assert(ok).IsTrue()
-
-			// Get the names of the files recursively from the archive.
-			files, err := getFiles(afs, ".")
-			g.Assert(err).IsNil()
-
-			// Ensure the files in the archive match what we are expecting.
-			expected := []string{
+		a := &Archive{
+			Filesystem: fs,
+			Files: []string{
+				"test",
 				"test_file.txt",
-				"test/file.txt",
-			}
+			},
+		}
 
-			// Sort the slices to ensure the comparison never fails if the
-			// contents are sorted differently.
-			sort.Strings(expected)
-			sort.Strings(files)
+		archivePath := filepath.Join(rfs.root, "archive.tar.gz")
+		require.NoError(t, a.Create(context.Background(), archivePath))
+		_, err := os.Stat(archivePath)
+		require.NoError(t, err)
 
-			g.Assert(files).Equal(expected)
-		})
+		genericFs, err := archives.FileSystem(context.Background(), archivePath, nil)
+		require.NoError(t, err)
+		afs, ok := genericFs.(iofs.ReadDirFS)
+		require.True(t, ok)
 
-		g.It("treats regular expression metacharacters in ignore patterns literally", func() {
-			g.Assert(fs.CreateDirectory("world (copy)", "/")).IsNil()
-			g.Assert(fs.CreateDirectory("logs", "/")).IsNil()
-			for _, name := range []string{"world (copy)/level.dat", "logs/latest.log", "server.jar"} {
-				r := strings.NewReader("hello, world!\n")
-				g.Assert(fs.Write(name, r, r.Size(), 0o644)).IsNil()
-			}
+		files, err := getFiles(afs, ".")
+		require.NoError(t, err)
 
-			a := &Archive{
-				Filesystem: fs,
-				Ignore:     "world (copy)/\n*.log\n",
-			}
+		expected := []string{
+			"test_file.txt",
+			"test/file.txt",
+		}
+		sort.Strings(expected)
+		sort.Strings(files)
+		assert.Equal(t, expected, files)
+	})
 
-			archivePath := filepath.Join(rfs.root, "archive.tar.gz")
-			g.Assert(a.Create(context.Background(), archivePath)).IsNil()
+	t.Run("treats regular expression metacharacters in ignore patterns literally", func(t *testing.T) {
+		t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
 
-			genericFs, err := archives.FileSystem(context.Background(), archivePath, nil)
-			g.Assert(err).IsNil()
-			afs, ok := genericFs.(iofs.ReadDirFS)
-			g.Assert(ok).IsTrue()
-
-			files, err := getFiles(afs, ".")
-			g.Assert(err).IsNil()
-			g.Assert(files).Equal([]string{"server.jar"})
-		})
-
-		g.It("rejects an ignore list that exceeds the limits", func() {
+		require.NoError(t, fs.CreateDirectory("world (copy)", "/"))
+		require.NoError(t, fs.CreateDirectory("logs", "/"))
+		for _, name := range []string{"world (copy)/level.dat", "logs/latest.log", "server.jar"} {
 			r := strings.NewReader("hello, world!\n")
-			g.Assert(fs.Write("server.jar", r, r.Size(), 0o644)).IsNil()
+			require.NoError(t, fs.Write(name, r, r.Size(), 0o644))
+		}
 
-			a := &Archive{
-				Filesystem: fs,
-				Ignore:     strings.Repeat("*a", MaxIgnorePatternWildcards+1),
-			}
+		a := &Archive{
+			Filesystem: fs,
+			Ignore:     "world (copy)/\n*.log\n",
+		}
 
-			archivePath := filepath.Join(rfs.root, "archive.tar.gz")
-			g.Assert(a.Create(context.Background(), archivePath)).IsNotNil()
-		})
+		archivePath := filepath.Join(rfs.root, "archive.tar.gz")
+		require.NoError(t, a.Create(context.Background(), archivePath))
+
+		genericFs, err := archives.FileSystem(context.Background(), archivePath, nil)
+		require.NoError(t, err)
+		afs, ok := genericFs.(iofs.ReadDirFS)
+		require.True(t, ok)
+
+		files, err := getFiles(afs, ".")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"server.jar"}, files)
+	})
+
+	t.Run("rejects an ignore list that exceeds the limits", func(t *testing.T) {
+		t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
+
+		r := strings.NewReader("hello, world!\n")
+		require.NoError(t, fs.Write("server.jar", r, r.Size(), 0o644))
+
+		a := &Archive{
+			Filesystem: fs,
+			Ignore:     strings.Repeat("*a", MaxIgnorePatternWildcards+1),
+		}
+
+		archivePath := filepath.Join(rfs.root, "archive.tar.gz")
+		require.Error(t, a.Create(context.Background(), archivePath))
 	})
 }
 

@@ -5,15 +5,18 @@ import (
 	"time"
 
 	"github.com/gbrlsnchs/jwt/v3"
-	"github.com/patrickmn/go-cache"
 )
 
-const tokenMinTTL = time.Minute * 60
-const tokenExpirySkew = time.Minute
+const (
+	tokenMinTTL        = time.Minute * 60
+	tokenExpirySkew    = time.Minute
+	tokenSweepInterval = time.Minute * 5
+)
 
 type TokenStore struct {
 	sync.Mutex
-	cache *cache.Cache
+	entries   map[string]time.Time
+	lastSweep time.Time
 }
 
 var (
@@ -23,11 +26,12 @@ var (
 
 // Returns the global unique token store cache. This is used to validate
 // one time token usage by storing any received tokens in a local memory
-// cache until they are ready to expire.
+// map until they are ready to expire.
 func getTokenStore() *TokenStore {
 	_tokensOnce.Do(func() {
 		_tokens = &TokenStore{
-			cache: cache.New(time.Minute*60, time.Minute*5),
+			entries:   make(map[string]time.Time),
+			lastSweep: time.Now(),
 		}
 	})
 
@@ -43,9 +47,10 @@ func (t *TokenStore) IsValidToken(token string) bool {
 // least the token's own expiry (plus a small skew). Tokens without an expiry
 // are kept for the default period.
 func (t *TokenStore) IsValidTokenUntil(token string, exp *jwt.Time) bool {
+	now := time.Now()
 	ttl := tokenMinTTL
 	if exp != nil && !exp.IsZero() {
-		if d := time.Until(exp.Time) + tokenExpirySkew; d > ttl {
+		if d := exp.Sub(now) + tokenExpirySkew; d > ttl {
 			ttl = d
 		}
 	}
@@ -53,11 +58,32 @@ func (t *TokenStore) IsValidTokenUntil(token string, exp *jwt.Time) bool {
 	t.Lock()
 	defer t.Unlock()
 
-	_, exists := t.cache.Get(token)
-
-	if !exists {
-		t.cache.Set(token, "", ttl)
+	if now.Sub(t.lastSweep) >= tokenSweepInterval {
+		for k, expiresAt := range t.entries {
+			if !now.Before(expiresAt) {
+				delete(t.entries, k)
+			}
+		}
+		t.lastSweep = now
 	}
 
-	return !exists
+	if expiresAt, exists := t.entries[token]; exists && now.Before(expiresAt) {
+		return false
+	}
+
+	t.entries[token] = now.Add(ttl)
+	return true
+}
+
+func (t *TokenStore) delete(token string) {
+	t.Lock()
+	defer t.Unlock()
+	delete(t.entries, token)
+}
+
+func (t *TokenStore) expiresAt(token string) (time.Time, bool) {
+	t.Lock()
+	defer t.Unlock()
+	exp, ok := t.entries[token]
+	return exp, ok
 }

@@ -13,8 +13,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/AlecAivazis/survey/v2"
-	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/spf13/cobra"
 
 	"github.com/pterodactyl/wings/config"
@@ -60,9 +58,10 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		target = configPath
 	}
 
+	reader := newPromptReader()
 	if _, err := os.Stat(target); err == nil && !configureArgs.Override {
 		// A failed or interrupted prompt leaves Override false, which aborts below.
-		_ = survey.AskOne(&survey.Confirm{Message: "Override existing configuration file"}, &configureArgs.Override)
+		configureArgs.Override, _ = promptConfirm(reader, "Override existing configuration file", false)
 		if !configureArgs.Override {
 			fmt.Println("Aborting process; a configuration file already exists for this node.")
 			os.Exit(1)
@@ -71,57 +70,50 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		panic(err)
 	}
 
-	var questions []*survey.Question
 	if configureArgs.PanelURL == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "PanelURL",
-			Prompt: &survey.Input{Message: "Panel URL: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					_, err := url.ParseRequestURI(str)
-					return err
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "Panel URL: ", func(str string) error {
+			_, err := url.ParseRequestURI(str)
+			return err
 		})
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
+		}
+		configureArgs.PanelURL = v
 	}
 
 	if configureArgs.Token == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "Token",
-			Prompt: &survey.Input{Message: "API Token: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					if len(str) == 0 {
-						return fmt.Errorf("please provide a valid authentication token")
-					}
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "API Token: ", func(str string) error {
+			if len(str) == 0 {
+				return fmt.Errorf("please provide a valid authentication token")
+			}
+			return nil
 		})
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
+		}
+		configureArgs.Token = v
 	}
 
 	if configureArgs.Node == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "Node",
-			Prompt: &survey.Input{Message: "Node ID: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					if !nodeIdRegex.Match([]byte(str)) {
-						return fmt.Errorf("please provide a valid authentication token")
-					}
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "Node ID: ", func(str string) error {
+			if !nodeIdRegex.MatchString(str) {
+				return fmt.Errorf("please provide a valid node ID")
+			}
+			return nil
 		})
-	}
-
-	if err := survey.Ask(questions, &configureArgs); err != nil {
-		if errors.Is(err, terminal.InterruptErr) {
-			return
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
 		}
-
-		panic(err)
+		configureArgs.Node = v
 	}
 
 	c := &http.Client{

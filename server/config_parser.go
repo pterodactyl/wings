@@ -4,7 +4,7 @@ import (
 	"runtime"
 
 	"emperror.dev/errors"
-	"github.com/gammazero/workerpool"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/internal/ufs"
 	"github.com/pterodactyl/wings/parser"
@@ -13,7 +13,8 @@ import (
 // UpdateConfigurationFiles updates all the defined configuration files for
 // a server automatically to ensure that they always use the specified values.
 func (s *Server) UpdateConfigurationFiles() {
-	pool := workerpool.New(runtime.NumCPU())
+	var g errgroup.Group
+	g.SetLimit(runtime.NumCPU())
 
 	s.Log().Debug("acquiring process configuration files...")
 	files := s.ProcessConfiguration().ConfigurationFiles
@@ -21,7 +22,7 @@ func (s *Server) UpdateConfigurationFiles() {
 	for _, cf := range files {
 		f := cf
 
-		pool.Submit(func() {
+		g.Go(func() error {
 			// Carry on with the other files if updating this one panics.
 			defer func() {
 				if r := recover(); r != nil {
@@ -32,7 +33,7 @@ func (s *Server) UpdateConfigurationFiles() {
 			if f.Parser == parser.File {
 				if _, err := s.Filesystem().UnixFS().Stat(f.FileName); errors.Is(err, ufs.ErrNotExist) {
 					s.Log().WithField("file_name", f.FileName).Debug("skipping text configuration file that does not exist yet")
-					return
+					return nil
 				}
 			}
 
@@ -40,7 +41,7 @@ func (s *Server) UpdateConfigurationFiles() {
 			file, err := s.Filesystem().Touch(f.FileName, ufs.O_RDWR|ufs.O_CREATE)
 			if err != nil {
 				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to open file for configuration")
-				return
+				return nil
 			}
 			closed := false
 			defer func() {
@@ -61,8 +62,9 @@ func (s *Server) UpdateConfigurationFiles() {
 			}
 
 			s.Log().WithField("file_name", f.FileName).Debug("finished processing server configuration file")
+			return nil
 		})
 	}
 
-	pool.StopWait()
+	_ = g.Wait()
 }

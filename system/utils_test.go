@@ -7,21 +7,17 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func Test_Utils(t *testing.T) {
-	g := Goblin(t)
-
-	g.Describe("ScanReader", func() {
+func TestUtils(t *testing.T) {
+	t.Run("ScanReader", func(t *testing.T) {
 		prevMaxBufferSize := maxBufferSize
 		t.Cleanup(func() { maxBufferSize = prevMaxBufferSize })
 
-		g.BeforeEach(func() {
+		t.Run("truncates and returns long lines", func(t *testing.T) {
 			maxBufferSize = 10
-		})
-
-		g.It("should truncate and return long lines", func() {
 			reader := strings.NewReader("hello world this is a long line\nof text that should be truncated\nnot here\nbut definitely on this line")
 
 			var lines []string
@@ -29,11 +25,11 @@ func Test_Utils(t *testing.T) {
 				lines = append(lines, string(line))
 			})
 
-			g.Assert(err).IsNil()
-			g.Assert(lines).Equal([]string{"hello worl", "of text th", "not here", "but defini"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"hello worl", "of text th", "not here", "but defini"}, lines)
 		})
 
-		g.It("should replace space-carriage-return sequences with CRLF", func() {
+		t.Run("replaces space-carriage-return sequences with CRLF", func(t *testing.T) {
 			maxBufferSize = 64
 			reader := strings.NewReader("foo \rbar\nbare\rcr\n")
 			var lines []string
@@ -41,51 +37,40 @@ func Test_Utils(t *testing.T) {
 				lines = append(lines, string(line))
 			})
 
-			g.Assert(err).IsNil()
-			g.Assert(lines).Equal([]string{"foo\r\nbar", "bare\rcr"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"foo\r\nbar", "bare\rcr"}, lines)
 		})
 	})
 
-	g.Describe("AtomicBool", func() {
-		var b *AtomicBool
-		g.BeforeEach(func() {
-			b = NewAtomicBool(false)
+	t.Run("AtomicBool", func(t *testing.T) {
+		t.Run("SwapIf swaps value only when different", func(t *testing.T) {
+			b := NewAtomicBool(false)
+
+			assert.False(t, b.SwapIf(false))
+			assert.False(t, b.Load())
+
+			assert.True(t, b.SwapIf(true))
+			assert.True(t, b.Load())
+
+			assert.False(t, b.SwapIf(true))
+			assert.True(t, b.Load())
+
+			assert.True(t, b.SwapIf(false))
+			assert.False(t, b.Load())
 		})
 
-		g.Describe("AtomicBool#SwapIf", func() {
-			g.It("swaps the value out if different than what is stored", func() {
-				o := b.SwapIf(false)
-				g.Assert(o).IsFalse()
-				g.Assert(b.Load()).IsFalse()
-
-				o = b.SwapIf(true)
-				g.Assert(o).IsTrue()
-				g.Assert(b.Load()).IsTrue()
-
-				o = b.SwapIf(true)
-				g.Assert(o).IsFalse()
-				g.Assert(b.Load()).IsTrue()
-
-				o = b.SwapIf(false)
-				g.Assert(o).IsTrue()
-				g.Assert(b.Load()).IsFalse()
-			})
-		})
-
-		g.It("can be marshaled with JSON", func() {
+		t.Run("marshals and unmarshals JSON", func(t *testing.T) {
 			type testStruct struct {
 				Value AtomicBool `json:"value"`
 			}
 
 			var o testStruct
-			err := json.Unmarshal([]byte(`{"value":true}`), &o)
+			require.NoError(t, json.Unmarshal([]byte(`{"value":true}`), &o))
+			assert.True(t, o.Value.Load())
 
-			g.Assert(err).IsNil()
-			g.Assert(o.Value.Load()).IsTrue()
-
-			b, err2 := json.Marshal(&o)
-			g.Assert(err2).IsNil()
-			g.Assert(b).Equal([]byte(`{"value":true}`))
+			b, err := json.Marshal(&o)
+			require.NoError(t, err)
+			assert.Equal(t, []byte(`{"value":true}`), b)
 		})
 	})
 }

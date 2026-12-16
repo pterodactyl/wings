@@ -5,126 +5,71 @@ import (
 	"testing"
 	"time"
 
-	"emperror.dev/errors"
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestPower(t *testing.T) {
-	g := Goblin(t)
+func TestLocker(t *testing.T) {
+	t.Run("IsLocked", func(t *testing.T) {
+		l := NewLocker()
+		assert.Equal(t, 1, cap(l.ch))
+		assert.False(t, l.IsLocked())
 
-	g.Describe("Locker", func() {
-		var l *Locker
-		g.BeforeEach(func() {
-			l = NewLocker()
+		l.ch <- true
+		assert.True(t, l.IsLocked())
+		<-l.ch
+		assert.False(t, l.IsLocked())
+
+		// Any value in the channel indicates locked state.
+		l.ch <- false
+		assert.True(t, l.IsLocked())
+		assert.Equal(t, 1, cap(l.ch))
+	})
+
+	t.Run("Acquire", func(t *testing.T) {
+		l := NewLocker()
+		require.NoError(t, l.Acquire())
+		assert.Equal(t, 1, cap(l.ch))
+		assert.Equal(t, 1, len(l.ch))
+
+		err := l.Acquire()
+		require.ErrorIs(t, err, ErrLockerLocked)
+		assert.Equal(t, 1, cap(l.ch))
+		assert.Equal(t, 1, len(l.ch))
+	})
+
+	t.Run("TryAcquire", func(t *testing.T) {
+		l := NewLocker()
+		require.NoError(t, l.TryAcquire(context.Background()))
+		assert.Equal(t, 1, len(l.ch))
+		assert.True(t, l.IsLocked())
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*100)
+		defer cancel()
+		err := l.TryAcquire(ctx)
+		require.ErrorIs(t, err, ErrLockerLocked)
+		assert.True(t, l.IsLocked())
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), time.Millisecond*500)
+		defer cancel2()
+		time.AfterFunc(time.Millisecond*50, func() {
+			l.Release()
 		})
+		require.NoError(t, l.TryAcquire(ctx2))
+		assert.True(t, l.IsLocked())
+	})
 
-		g.Describe("PowerLocker#IsLocked", func() {
-			g.It("should return false when the channel is empty", func() {
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(l.IsLocked()).IsFalse()
-			})
+	t.Run("Release", func(t *testing.T) {
+		l := NewLocker()
+		require.NoError(t, l.Acquire())
+		assert.True(t, l.IsLocked())
+		l.Release()
+		assert.Equal(t, 0, len(l.ch))
+		assert.False(t, l.IsLocked())
 
-			g.It("should return true when the channel is at capacity", func() {
-				l.ch <- true
-
-				g.Assert(l.IsLocked()).IsTrue()
-				<-l.ch
-				g.Assert(l.IsLocked()).IsFalse()
-
-				// We don't care what the channel value is, just that there is
-				// something in it.
-				l.ch <- false
-				g.Assert(l.IsLocked()).IsTrue()
-				g.Assert(cap(l.ch)).Equal(1)
-			})
-		})
-
-		g.Describe("PowerLocker#Acquire", func() {
-			g.It("should acquire a lock when channel is empty", func() {
-				err := l.Acquire()
-
-				g.Assert(err).IsNil()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(1)
-			})
-
-			g.It("should return an error when the channel is full", func() {
-				l.ch <- true
-
-				err := l.Acquire()
-
-				g.Assert(err).IsNotNil()
-				g.Assert(errors.Is(err, ErrLockerLocked)).IsTrue()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(1)
-			})
-		})
-
-		g.Describe("PowerLocker#TryAcquire", func() {
-			g.It("should acquire a lock when channel is empty", func() {
-				g.Timeout(time.Second)
-
-				err := l.TryAcquire(context.Background())
-
-				g.Assert(err).IsNil()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(1)
-				g.Assert(l.IsLocked()).IsTrue()
-			})
-
-			g.It("should block until context is canceled if channel is full", func() {
-				g.Timeout(time.Second)
-				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*500)
-				defer cancel()
-
-				l.ch <- true
-				err := l.TryAcquire(ctx)
-
-				g.Assert(err).IsNotNil()
-				g.Assert(errors.Is(err, ErrLockerLocked)).IsTrue()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(1)
-				g.Assert(l.IsLocked()).IsTrue()
-			})
-
-			g.It("should block until lock can be acquired", func() {
-				g.Timeout(time.Second)
-
-				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*200)
-				defer cancel()
-
-				g.Assert(l.Acquire()).IsNil()
-				go func() {
-					time.AfterFunc(time.Millisecond*50, func() {
-						l.Release()
-					})
-				}()
-
-				err := l.TryAcquire(ctx)
-				g.Assert(err).IsNil()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(1)
-				g.Assert(l.IsLocked()).IsTrue()
-			})
-		})
-
-		g.Describe("PowerLocker#Release", func() {
-			g.It("should release when channel is full", func() {
-				g.Assert(l.Acquire()).IsNil()
-				g.Assert(l.IsLocked()).IsTrue()
-				l.Release()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(0)
-				g.Assert(l.IsLocked()).IsFalse()
-			})
-
-			g.It("should release when channel is empty", func() {
-				g.Assert(l.IsLocked()).IsFalse()
-				l.Release()
-				g.Assert(cap(l.ch)).Equal(1)
-				g.Assert(len(l.ch)).Equal(0)
-				g.Assert(l.IsLocked()).IsFalse()
-			})
-		})
+		// Releasing an already unlocked locker is a no-op.
+		l.Release()
+		assert.Equal(t, 0, len(l.ch))
+		assert.False(t, l.IsLocked())
 	})
 }

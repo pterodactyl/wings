@@ -14,12 +14,12 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/juju/ratelimit"
 	"github.com/klauspost/pgzip"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/internal/progress"
 	"github.com/pterodactyl/wings/internal/ufs"
+	"github.com/pterodactyl/wings/system"
 )
 
 const memory = 4 * 1024
@@ -98,13 +98,9 @@ func (a *Archive) Create(ctx context.Context, dst string) error {
 
 	// Select a writer based off of the WriteLimit configuration option. If there is no
 	// write limit, use the file as the writer.
-	var writer io.Writer
+	var writer io.Writer = f
 	if writeLimit := int64(config.Get().System.Backups.WriteLimit * 1024 * 1024); writeLimit > 0 {
-		// Token bucket with a capacity of "writeLimit" MiB, adding "writeLimit" MiB/s
-		// and then wrap the file writer with the token bucket limiter.
-		writer = ratelimit.Writer(f, ratelimit.NewBucketWithRate(float64(writeLimit), writeLimit))
-	} else {
-		writer = f
+		writer = system.NewRateLimitWriter(ctx, f, writeLimit)
 	}
 
 	if err := a.Stream(ctx, writer); err != nil {

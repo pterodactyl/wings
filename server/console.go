@@ -5,8 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mitchellh/colorstring"
-
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/system"
 )
@@ -25,7 +23,7 @@ func (s *Server) PublishConsoleOutputFromDaemon(data string) {
 	})
 	s.Events().Publish(
 		ConsoleOutputEvent,
-		colorstring.Color(fmt.Sprintf("[yellow][bold][%s Daemon]:[default] %s", appName, data)),
+		fmt.Sprintf("\x1b[33m\x1b[1m[%s Daemon]:\x1b[39m %s", appName, data),
 	)
 }
 

@@ -12,7 +12,7 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/gammazero/workerpool"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
@@ -263,11 +263,12 @@ func (m *Manager) init(ctx context.Context) error {
 	start := time.Now()
 	log.WithField("total_configs", len(servers)).Info("processing servers returned by the API")
 
-	pool := workerpool.New(runtime.NumCPU())
-	log.Debugf("using %d workerpools to instantiate server instances", runtime.NumCPU())
+	var g errgroup.Group
+	g.SetLimit(runtime.NumCPU())
+	log.Debugf("using %d concurrent workers to instantiate server instances", runtime.NumCPU())
 	for _, data := range servers {
 		data := data
-		pool.Submit(func() {
+		g.Go(func() error {
 			// Parse the json.RawMessage into an expected struct value. We do this here so that a single broken
 			// server does not cause the entire boot process to hang, and allows us to show more useful error
 			// messaging in the output.
@@ -277,23 +278,24 @@ func (m *Manager) init(ctx context.Context) error {
 			log.WithField("server", data.Uuid).Info("creating new server object from API response")
 			if err := json.Unmarshal(data.ProcessConfiguration, &d.ProcessConfiguration); err != nil {
 				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to parse server configuration from API response, skipping...")
-				return
+				return nil
 			}
 			s, err := m.InitServer(data.Uuid, d)
 			if err != nil {
 				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to load server, skipping...")
-				return
+				return nil
 			}
 			if !m.AddIfMissing(s) {
 				s.CleanupForDestroy()
 				log.WithField("server", data.Uuid).Error("server was returned by the API more than once, skipping...")
 			}
+			return nil
 		})
 	}
 
 	// Wait until we've processed all the configuration files in the directory
 	// before continuing.
-	pool.StopWait()
+	_ = g.Wait()
 
 	diff := time.Since(start)
 	log.WithField("duration", diff.String()).Info("finished processing server configurations")

@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/cenkalti/backoff/v4"
-	"github.com/juju/ratelimit"
+	"github.com/cenkalti/backoff/v5"
 	"github.com/mholt/archives"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server/filesystem"
+	"github.com/pterodactyl/wings/system"
 )
 
 type S3Backup struct {
@@ -99,10 +99,8 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 // on the machine when writing files to the disk.
 func (s *S3Backup) Restore(ctx context.Context, r io.Reader, callback RestoreCallback) error {
 	reader := r
-	// Steal the logic we use for making backups which will be applied when restoring
-	// this specific backup. This allows us to prevent overloading the disk unintentionally.
 	if writeLimit := int64(config.Get().System.Backups.WriteLimit * 1024 * 1024); writeLimit > 0 {
-		reader = ratelimit.Reader(r, ratelimit.NewBucketWithRate(float64(writeLimit), writeLimit))
+		reader = system.NewRateLimitReader(ctx, r, writeLimit)
 	}
 	if err := format.Extract(ctx, reader, func(ctx context.Context, f archives.FileInfo) error {
 		r, err := f.Open()
@@ -184,14 +182,11 @@ func newS3FileUploader(file io.ReadCloser) *s3FileUploader {
 	}
 }
 
-// backoff returns a new expoential backoff implementation using a context that
-// will also stop the backoff if it is canceled.
-func (fu *s3FileUploader) backoff(ctx context.Context) backoff.BackOffContext {
+// backoff returns a new exponential backoff configuration.
+func (fu *s3FileUploader) backoff() *backoff.ExponentialBackOff {
 	b := backoff.NewExponentialBackOff()
 	b.Multiplier = 2
-	b.MaxElapsedTime = time.Minute
-
-	return backoff.WithContext(b, ctx)
+	return b
 }
 
 // uploadPart attempts to upload a given S3 file part to the S3 system. If a
@@ -224,12 +219,11 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 		size = int64(len(buffered))
 	}
 
-	var etag string
-	err := backoff.Retry(func() error {
+	etag, err := backoff.Retry(ctx, func() (string, error) {
 		var body io.ReadCloser
 		if seeker != nil {
 			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
-				return backoff.Permanent(errors.Wrap(err, "backup: failed to rewind S3 part"))
+				return "", backoff.Permanent(errors.Wrap(err, "backup: failed to rewind S3 part"))
 			}
 			body = io.NopCloser(io.LimitReader(seeker, size))
 		} else {
@@ -238,7 +232,7 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 
 		r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, body)
 		if err != nil {
-			return backoff.Permanent(errors.Wrap(err, "backup: could not create request for S3"))
+			return "", backoff.Permanent(errors.Wrap(err, "backup: could not create request for S3"))
 		}
 		r.ContentLength = size
 		r.Header.Add("Content-Length", strconv.FormatInt(size, 10))
@@ -247,11 +241,11 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 		res, err := fu.client.Do(r)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				return backoff.Permanent(err)
+				return "", backoff.Permanent(err)
 			}
 			// Don't use a permanent error here, if there is a temporary resolution error with
 			// the URL due to DNS issues we want to keep re-trying.
-			return errors.Wrap(err, "backup: S3 HTTP request failed")
+			return "", errors.Wrap(err, "backup: S3 HTTP request failed")
 		}
 		_ = res.Body.Close()
 
@@ -261,17 +255,15 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 			// the S3 endpoint. Any 4xx error should be treated as an error that a retry
 			// would not fix.
 			if res.StatusCode >= http.StatusInternalServerError {
-				return err
+				return "", err
 			}
-			return backoff.Permanent(err)
+			return "", backoff.Permanent(err)
 		}
 
 		// Get the ETag from the uploaded part, this should be sent with the
 		// CompleteMultipartUpload request.
-		etag = res.Header.Get("ETag")
-
-		return nil
-	}, fu.backoff(ctx))
+		return res.Header.Get("ETag"), nil
+	}, backoff.WithBackOff(fu.backoff()), backoff.WithMaxElapsedTime(time.Minute))
 	if err != nil {
 		var permanent *backoff.PermanentError
 		if errors.As(err, &permanent) {

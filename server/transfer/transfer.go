@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/apex/log"
-	"github.com/mitchellh/colorstring"
 
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/system"
@@ -109,7 +108,7 @@ func (t *Transfer) SetStatus(s Status) {
 func (t *Transfer) SendMessage(v string) {
 	t.Server.Events().Publish(
 		server.TransferLogsEvent,
-		colorstring.Color("[yellow][bold]"+time.Now().Format(time.RFC1123)+" [Transfer System] [Source Node]:[default] "+v),
+		"\x1b[33m\x1b[1m"+time.Now().Format(time.RFC1123)+" [Transfer System] [Source Node]:\x1b[39m "+v,
 	)
 }
 

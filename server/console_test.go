@@ -4,50 +4,46 @@ import (
 	"testing"
 	"time"
 
-	"github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestConsoleThrottle(t *testing.T) {
-	g := goblin.Goblin(t)
+	t.Run("blocks messages once the per-period limit is exceeded", func(t *testing.T) {
+		ct := newConsoleThrottle(1, time.Second)
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+	})
 
-	g.Describe("ConsoleThrottle", func() {
-		g.It("blocks messages once the per-period limit is exceeded", func() {
-			t := newConsoleThrottle(1, time.Second)
-			g.Assert(t.Allow()).IsTrue()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(t.Allow()).IsFalse()
-		})
+	t.Run("calls strike once per throttled period", func(t *testing.T) {
+		ct := newConsoleThrottle(1, time.Millisecond*50)
 
-		g.It("calls strike once per throttled period", func() {
-			t := newConsoleThrottle(1, time.Millisecond*50)
+		var times int
+		ct.strike = func() {
+			times++
+		}
 
-			var times int
-			t.strike = func() {
-				times++
-			}
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.Equal(t, 1, times)
 
-			g.Assert(t.Allow()).IsTrue()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(times).Equal(1)
+		time.Sleep(time.Millisecond * 80)
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.Equal(t, 2, times)
+	})
 
-			time.Sleep(time.Millisecond * 80)
-			g.Assert(t.Allow()).IsTrue()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(times).Equal(2)
-		})
+	t.Run("is properly reset", func(t *testing.T) {
+		ct := newConsoleThrottle(10, time.Second)
 
-		g.It("is properly reset", func() {
-			t := newConsoleThrottle(10, time.Second)
-
-			for i := 0; i < 10; i++ {
-				g.Assert(t.Allow()).IsTrue()
-			}
-			g.Assert(t.Allow()).IsFalse()
-			t.Reset()
-			g.Assert(t.Allow()).IsTrue()
-		})
+		for i := 0; i < 10; i++ {
+			assert.True(t, ct.Allow())
+		}
+		assert.False(t, ct.Allow())
+		ct.Reset()
+		assert.True(t, ct.Allow())
 	})
 }
 
@@ -84,10 +80,10 @@ func TestConsoleThrottleAllowBytes(t *testing.T) {
 }
 
 func BenchmarkConsoleThrottle(b *testing.B) {
-	t := newConsoleThrottle(10, time.Millisecond*10)
+	ct := newConsoleThrottle(10, time.Millisecond*10)
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		t.Allow()
+		ct.Allow()
 	}
 }

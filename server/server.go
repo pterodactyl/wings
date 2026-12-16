@@ -13,8 +13,8 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/asaskevich/govalidator"
 	"github.com/creasty/defaults"
+	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
@@ -234,7 +234,7 @@ func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) e
 
 	// Only accept a UUID from the Panel, and never allow it to change once the
 	// server has been created.
-	if !govalidator.IsUUID(c.Uuid) {
+	if _, err := uuid.Parse(c.Uuid); err != nil {
 		return errors.New("server: configuration returned by the Panel contains an invalid server uuid")
 	}
 	if id := s.ID(); id != "" && id != c.Uuid {

@@ -6,7 +6,8 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func MutexLocked(m *sync.RWMutex) bool {
@@ -18,119 +19,104 @@ func MutexLocked(m *sync.RWMutex) bool {
 }
 
 func TestSink(t *testing.T) {
-	g := Goblin(t)
+	t.Run("On pushes additional channels to a sink", func(t *testing.T) {
+		pool := &SinkPool{}
+		assert.Empty(t, pool.sinks)
 
-	g.Describe("SinkPool#On", func() {
-		g.It("pushes additional channels to a sink", func() {
-			pool := &SinkPool{}
+		c1 := make(chan []byte, 1)
+		pool.On(c1)
 
-			g.Assert(pool.sinks).IsZero()
-
-			c1 := make(chan []byte, 1)
-			pool.On(c1)
-
-			g.Assert(len(pool.sinks)).Equal(1)
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
-		})
+		assert.Len(t, pool.sinks, 1)
+		assert.False(t, MutexLocked(&pool.mu))
 	})
 
-	g.Describe("SinkPool#Off", func() {
-		var pool *SinkPool
-		g.BeforeEach(func() {
-			pool = &SinkPool{}
-		})
-
-		g.It("works when no sinks are registered", func() {
+	t.Run("Off", func(t *testing.T) {
+		t.Run("works when no sinks are registered", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make(chan []byte, 1)
 
-			g.Assert(pool.sinks).IsZero()
+			assert.Empty(t, pool.sinks)
 			pool.Off(ch)
 
-			g.Assert(pool.sinks).IsZero()
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.Empty(t, pool.sinks)
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 
-		g.It("does not remove any sinks when the channel does not match", func() {
+		t.Run("does not remove any sinks when the channel does not match", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make(chan []byte, 1)
 			ch2 := make(chan []byte, 1)
 
 			pool.On(ch)
-			g.Assert(len(pool.sinks)).Equal(1)
+			assert.Len(t, pool.sinks, 1)
 
 			pool.Off(ch2)
-			g.Assert(len(pool.sinks)).Equal(1)
-			g.Assert(pool.sinks[0]).Equal(ch)
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.Len(t, pool.sinks, 1)
+			assert.Equal(t, ch, pool.sinks[0])
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 
-		g.It("removes a channel and maintains the order", func() {
+		t.Run("removes a channel and maintains the order", func(t *testing.T) {
+			pool := &SinkPool{}
 			channels := make([]chan []byte, 8)
 			for i := 0; i < len(channels); i++ {
 				channels[i] = make(chan []byte, 1)
 				pool.On(channels[i])
 			}
 
-			g.Assert(len(pool.sinks)).Equal(8)
+			assert.Len(t, pool.sinks, 8)
 
 			pool.Off(channels[2])
-			g.Assert(len(pool.sinks)).Equal(7)
-			g.Assert(pool.sinks[1]).Equal(channels[1])
-			g.Assert(pool.sinks[2]).Equal(channels[3])
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.Len(t, pool.sinks, 7)
+			assert.Equal(t, channels[1], pool.sinks[1])
+			assert.Equal(t, channels[3], pool.sinks[2])
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 
-		g.It("does not panic if a nil channel is provided", func() {
+		t.Run("does not panic if a nil channel is provided", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make([]chan []byte, 1)
 
-			defer func() {
-				if r := recover(); r != nil {
-					g.Fail("removing a nil channel should not cause a panic")
-				}
-			}()
-
-			pool.On(ch[0])
-			pool.Off(ch[0])
-
-			g.Assert(len(pool.sinks)).Equal(0)
+			require.NotPanics(t, func() {
+				pool.On(ch[0])
+				pool.Off(ch[0])
+			})
+			assert.Empty(t, pool.sinks)
 		})
 	})
 
-	g.Describe("SinkPool#Push", func() {
-		var pool *SinkPool
-		g.BeforeEach(func() {
-			pool = &SinkPool{}
-		})
-
-		g.It("works when no sinks are registered", func() {
-			g.Assert(len(pool.sinks)).IsZero()
+	t.Run("Push", func(t *testing.T) {
+		t.Run("works when no sinks are registered", func(t *testing.T) {
+			pool := &SinkPool{}
+			assert.Empty(t, pool.sinks)
 			pool.Push([]byte("test"))
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 
-		g.It("sends data to every registered sink", func() {
+		t.Run("sends data to every registered sink", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch1 := make(chan []byte, 1)
 			ch2 := make(chan []byte, 1)
 
 			pool.On(ch1)
 			pool.On(ch2)
 
-			g.Assert(len(pool.sinks)).Equal(2)
+			assert.Len(t, pool.sinks, 2)
 			b := []byte("test")
 			pool.Push(b)
 
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
-			g.Assert(<-ch1).Equal(b)
-			g.Assert(<-ch2).Equal(b)
-			g.Assert(len(pool.sinks)).Equal(2)
+			assert.False(t, MutexLocked(&pool.mu))
+			assert.Equal(t, b, <-ch1)
+			assert.Equal(t, b, <-ch2)
+			assert.Len(t, pool.sinks, 2)
 		})
 
-		g.It("uses a ring-buffer to avoid blocking when the channel is full", func() {
+		t.Run("uses a ring-buffer to avoid blocking when the channel is full", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch1 := make(chan []byte, 1)
 			ch2 := make(chan []byte, 2)
 			ch3 := make(chan []byte)
 
-			// ch1 and ch2 are now full, and would block if the code doesn't account
-			// for a full buffer.
 			ch1 <- []byte("pre-test")
 			ch2 <- []byte("pre-test")
 			ch2 <- []byte("pre-test 2")
@@ -142,25 +128,21 @@ func TestSink(t *testing.T) {
 			pool.Push([]byte("testing"))
 			time.Sleep(time.Millisecond * 20)
 
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
-			// We expect that value previously in the channel to have been dumped
-			// and therefore only the value we pushed will be present. For ch2 we
-			// expect only the first message was dropped, and the second one is now
-			// the first in the out queue.
-			g.Assert(<-ch1).Equal([]byte("testing"))
-			g.Assert(<-ch2).Equal([]byte("pre-test 2"))
-			g.Assert(<-ch2).Equal([]byte("testing"))
+			assert.False(t, MutexLocked(&pool.mu))
+			assert.Equal(t, []byte("testing"), <-ch1)
+			assert.Equal(t, []byte("pre-test 2"), <-ch2)
+			assert.Equal(t, []byte("testing"), <-ch2)
 
-			// Now, push again and expect similar results.
 			pool.Push([]byte("testing 2"))
 			time.Sleep(time.Millisecond * 20)
 
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
-			g.Assert(<-ch1).Equal([]byte("testing 2"))
-			g.Assert(<-ch2).Equal([]byte("testing 2"))
+			assert.False(t, MutexLocked(&pool.mu))
+			assert.Equal(t, []byte("testing 2"), <-ch1)
+			assert.Equal(t, []byte("testing 2"), <-ch2)
 		})
 
-		g.It("preserves FIFO order on ring-buffer eviction", func() {
+		t.Run("preserves FIFO order on ring-buffer eviction", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make(chan []byte, 4)
 			pool.On(ch)
 
@@ -168,18 +150,17 @@ func TestSink(t *testing.T) {
 				pool.Push([]byte(fmt.Sprintf("iteration %d", i)))
 			}
 
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
-			g.Assert(len(ch)).Equal(4)
-
-			g.Timeout(time.Millisecond * 500)
-			g.Assert(<-ch).Equal([]byte("iteration 96"))
-			g.Assert(<-ch).Equal([]byte("iteration 97"))
-			g.Assert(<-ch).Equal([]byte("iteration 98"))
-			g.Assert(<-ch).Equal([]byte("iteration 99"))
-			g.Assert(len(ch)).Equal(0)
+			assert.False(t, MutexLocked(&pool.mu))
+			assert.Len(t, ch, 4)
+			assert.Equal(t, []byte("iteration 96"), <-ch)
+			assert.Equal(t, []byte("iteration 97"), <-ch)
+			assert.Equal(t, []byte("iteration 98"), <-ch)
+			assert.Equal(t, []byte("iteration 99"), <-ch)
+			assert.Empty(t, ch)
 		})
 
-		g.It("handles concurrent pushes safely", func() {
+		t.Run("handles concurrent pushes safely", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make(chan []byte, 4)
 			pool.On(ch)
 
@@ -195,48 +176,44 @@ func TestSink(t *testing.T) {
 			}
 			wg.Wait()
 
-			g.Assert(len(ch)).Equal(4)
+			assert.Len(t, ch, 4)
 		})
 	})
 
-	g.Describe("SinkPool#Destroy", func() {
-		var pool *SinkPool
-		g.BeforeEach(func() {
-			pool = &SinkPool{}
-		})
-
-		g.It("works if no sinks are registered", func() {
+	t.Run("Destroy", func(t *testing.T) {
+		t.Run("works if no sinks are registered", func(t *testing.T) {
+			pool := &SinkPool{}
 			pool.Destroy()
-
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 
-		g.It("closes all channels fully", func() {
+		t.Run("closes all channels fully", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch1 := make(chan []byte, 1)
 			ch2 := make(chan []byte, 1)
 
 			pool.On(ch1)
 			pool.On(ch2)
 
-			g.Assert(len(pool.sinks)).Equal(2)
+			assert.Len(t, pool.sinks, 2)
 			pool.Destroy()
-			g.Assert(pool.sinks).IsZero()
+			assert.Empty(t, pool.sinks)
 
 			_, ok1 := <-ch1
 			_, ok2 := <-ch2
-			g.Assert(ok1).IsFalse()
-			g.Assert(ok2).IsFalse()
+			assert.False(t, ok1)
+			assert.False(t, ok2)
 		})
 
-		g.It("works when a sink channel is nil", func() {
+		t.Run("works when a sink channel is nil", func(t *testing.T) {
+			pool := &SinkPool{}
 			ch := make([]chan []byte, 2)
 
 			pool.On(ch[0])
 			pool.On(ch[1])
 
 			pool.Destroy()
-
-			g.Assert(MutexLocked(&pool.mu)).IsFalse()
+			assert.False(t, MutexLocked(&pool.mu))
 		})
 	})
 }

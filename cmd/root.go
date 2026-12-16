@@ -22,11 +22,10 @@ import (
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/multi"
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/gammazero/workerpool"
-	"github.com/mitchellh/colorstring"
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
@@ -202,10 +201,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}
 	}()
 
-	// Create a new workerpool that limits us to 4 servers being bootstrapped at a time
-	// on Wings. This allows us to ensure the environment exists, write configurations,
-	// and reboot processes without causing a slow-down due to sequential booting.
-	pool := workerpool.New(4)
+	// Limit to 4 servers being bootstrapped concurrently on Wings.
+	var g errgroup.Group
+	g.SetLimit(4)
 	for _, serv := range manager.All() {
 		s := serv
 
@@ -215,7 +213,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			continue
 		}
 
-		pool.Submit(func() {
+		g.Go(func() error {
 			s.Log().Info("configuring server environment and restoring to previous state")
 			var st string
 			if state, exists := states[s.ID()]; exists {
@@ -277,11 +275,12 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 					s.Log().WithError(err).Error("failed to re-sync server configuration")
 				}
 			}
+			return nil
 		})
 	}
 
 	// Wait until all the servers are ready to go before we fire up the SFTP and HTTP servers.
-	pool.StopWait()
+	_ = g.Wait()
 	defer func() {
 		// Cancel the context on all the running servers at this point, even though the
 		// program is just shutting down.
@@ -501,13 +500,13 @@ func initLogging() {
 
 // Prints the wings logo, nothing special here!
 func printLogo() {
-	fmt.Printf(colorstring.Color(`
+	fmt.Printf(`
                      ____
-__ [blue][bold]Pterodactyl[reset] _____/___/_______ _______ ______
+__ `+"\x1b[34m\x1b[1m"+`Pterodactyl`+"\x1b[0m"+` _____/___/_______ _______ ______
 \_____\    \/\/    /   /       /  __   /   ___/
    \___\          /   /   /   /  /_/  /___   /
         \___/\___/___/___/___/___    /______/
-                            /_______/ [bold]%s[reset]
+                            /_______/ `+"\x1b[1m"+`%s`+"\x1b[0m"+`
 
 Copyright © 2018 - %d Dane Everitt & Contributors
 
@@ -517,12 +516,12 @@ License:  https://github.com/pterodactyl/wings/blob/develop/LICENSE
 
 This software is made available under the terms of the MIT license.
 The above copyright notice and this permission notice shall be included
-in all copies or substantial portions of the Software.%s`), system.Version, time.Now().Year(), "\n\n")
+in all copies or substantial portions of the Software.%s`, system.Version, time.Now().Year(), "\n\n")
 }
 
 func exitWithConfigurationNotice() {
-	fmt.Printf(colorstring.Color(`
-[_red_][white][bold]Error: Configuration File Not Found[reset]
+	fmt.Printf(`
+`+"\x1b[41m\x1b[37m\x1b[1m"+`Error: Configuration File Not Found`+"\x1b[0m"+`
 
 Wings was not able to locate your configuration file, and therefore is not
 able to complete its boot process. Please ensure you have copied your instance
@@ -530,9 +529,9 @@ configuration file into the default location below.
 
 Default Location: %s
 
-[yellow]This is not a bug with this software. Please do not make a bug report
-for this issue, it will be closed.[reset]
+`+"\x1b[33m"+`This is not a bug with this software. Please do not make a bug report
+for this issue, it will be closed.`+"\x1b[0m"+`
 
-`), config.DefaultLocation)
+`, config.DefaultLocation)
 	os.Exit(1)
 }

@@ -6,135 +6,95 @@ import (
 	"path/filepath"
 	"testing"
 
-	"emperror.dev/errors"
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pterodactyl/wings/internal/ufs"
 )
 
-// We test against accessing files outside the root directory in the tests, however it
-// is still possible for someone to mess up and not properly use this safe path call. In
-// order to truly confirm this, we'll try to pass in a symlinked malicious file to all of
-// the calls and ensure they all fail with the same reason.
+// Confirm symlinked files pointing outside the server root are blocked across
+// write, directory creation, rename, and copy operations.
 func TestFilesystem_Blocks_Symlinks(t *testing.T) {
-	g := Goblin(t)
 	fs, rfs := NewFs()
 	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
 
-	if err := rfs.CreateServerFileFromString("/../malicious.txt", "external content"); err != nil {
-		panic(err)
-	}
+	require.NoError(t, rfs.CreateServerFileFromString("/../malicious.txt", "external content"))
+	require.NoError(t, os.Mkdir(filepath.Join(rfs.root, "/malicious_dir"), 0o777))
+	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "malicious.txt"), filepath.Join(rfs.root, "/server/symlinked.txt")))
+	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "malicious_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt")))
+	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist2.txt")))
+	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "/malicious_dir"), filepath.Join(rfs.root, "/server/external_dir")))
 
-	if err := os.Mkdir(filepath.Join(rfs.root, "/malicious_dir"), 0o777); err != nil {
-		panic(err)
-	}
-
-	if err := os.Symlink(filepath.Join(rfs.root, "malicious.txt"), filepath.Join(rfs.root, "/server/symlinked.txt")); err != nil {
-		panic(err)
-	}
-
-	if err := os.Symlink(filepath.Join(rfs.root, "malicious_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt")); err != nil {
-		panic(err)
-	}
-
-	if err := os.Symlink(filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist2.txt")); err != nil {
-		panic(err)
-	}
-
-	if err := os.Symlink(filepath.Join(rfs.root, "/malicious_dir"), filepath.Join(rfs.root, "/server/external_dir")); err != nil {
-		panic(err)
-	}
-
-	g.Describe("Writefile", func() {
-		g.It("cannot write to a file symlinked outside the root", func() {
-			r := bytes.NewReader([]byte("testing"))
-
-			err := fs.Writefile("symlinked.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
+	t.Run("Writefile", func(t *testing.T) {
+		t.Run("cannot write to a file symlinked outside the root", func(t *testing.T) {
+			err := fs.Writefile("symlinked.txt", bytes.NewReader([]byte("testing")))
+			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
 		})
 
-		g.It("cannot write to a non-existent file symlinked outside the root", func() {
-			r := bytes.NewReader([]byte("testing what the fuck"))
-
-			err := fs.Writefile("symlinked_does_not_exist.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
+		t.Run("cannot write to a non-existent file symlinked outside the root", func(t *testing.T) {
+			err := fs.Writefile("symlinked_does_not_exist.txt", bytes.NewReader([]byte("testing")))
+			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
 		})
 
-		g.It("cannot write to chained symlinks with target that does not exist outside the root", func() {
-			r := bytes.NewReader([]byte("testing what the fuck"))
-
-			err := fs.Writefile("symlinked_does_not_exist2.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
+		t.Run("cannot write to chained symlinks with target that does not exist outside the root", func(t *testing.T) {
+			err := fs.Writefile("symlinked_does_not_exist2.txt", bytes.NewReader([]byte("testing")))
+			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
 		})
 
-		g.It("cannot write a file to a directory symlinked outside the root", func() {
-			r := bytes.NewReader([]byte("testing"))
-
-			err := fs.Writefile("external_dir/foo.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
+		t.Run("cannot write a file to a directory symlinked outside the root", func(t *testing.T) {
+			err := fs.Writefile("external_dir/foo.txt", bytes.NewReader([]byte("testing")))
+			require.ErrorIs(t, err, ufs.ErrNotDirectory)
 		})
 	})
 
-	g.Describe("CreateDirectory", func() {
-		g.It("cannot create a directory outside the root", func() {
+	t.Run("CreateDirectory", func(t *testing.T) {
+		t.Run("cannot create a directory outside the root", func(t *testing.T) {
 			err := fs.CreateDirectory("my_dir", "external_dir")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
+			require.ErrorIs(t, err, ufs.ErrNotDirectory)
 		})
 
-		g.It("cannot create a nested directory outside the root", func() {
+		t.Run("cannot create a nested directory outside the root", func(t *testing.T) {
 			err := fs.CreateDirectory("my/nested/dir", "external_dir/foo/bar")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
+			require.ErrorIs(t, err, ufs.ErrNotDirectory)
 		})
 	})
 
-	g.Describe("Rename", func() {
-		g.It("can rename a file symlinked outside the directory root", func() {
+	t.Run("Rename", func(t *testing.T) {
+		t.Run("can rename a file symlinked outside the directory root", func(t *testing.T) {
 			_, err := os.Lstat(filepath.Join(rfs.root, "server", "symlinked.txt"))
-			g.Assert(err).IsNil()
-			err = fs.Rename("symlinked.txt", "foo.txt")
-			g.Assert(err).IsNil()
+			require.NoError(t, err)
+			require.NoError(t, fs.Rename("symlinked.txt", "foo.txt"))
 			_, err = os.Lstat(filepath.Join(rfs.root, "server", "foo.txt"))
-			g.Assert(err).IsNil()
+			require.NoError(t, err)
 		})
 
-		g.It("can rename a symlinked directory outside the root", func() {
+		t.Run("can rename a symlinked directory outside the root", func(t *testing.T) {
 			_, err := os.Lstat(filepath.Join(rfs.root, "server", "external_dir"))
-			g.Assert(err).IsNil()
-			err = fs.Rename("external_dir", "foo")
-			g.Assert(err).IsNil()
+			require.NoError(t, err)
+			require.NoError(t, fs.Rename("external_dir", "foo"))
 			_, err = os.Lstat(filepath.Join(rfs.root, "server", "foo"))
-			g.Assert(err).IsNil()
+			require.NoError(t, err)
 		})
 
-		g.It("cannot rename a file to a location outside the directory root", func() {
-			_ = rfs.CreateServerFileFromString("my_file.txt", "internal content")
-			t.Log(rfs.root)
+		t.Run("cannot rename a file to a location outside the directory root", func(t *testing.T) {
+			require.NoError(t, rfs.CreateServerFileFromString("my_file.txt", "internal content"))
 
 			st, err := os.Lstat(filepath.Join(rfs.root, "server", "foo"))
-			g.Assert(err).IsNil()
-			g.Assert(st.Mode()&ufs.ModeSymlink != 0).IsTrue()
+			require.NoError(t, err)
+			assert.NotZero(t, st.Mode()&ufs.ModeSymlink)
 
 			err = fs.Rename("my_file.txt", "foo/my_file.txt")
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue()
+			require.ErrorIs(t, err, ufs.ErrNotDirectory)
 
 			_, err = os.Lstat(filepath.Join(rfs.root, "malicious_dir", "my_file.txt"))
-			g.Assert(errors.Is(err, ufs.ErrNotExist)).IsTrue()
+			assert.ErrorIs(t, err, ufs.ErrNotExist)
 		})
 	})
 
-	g.Describe("Copy", func() {
-		g.It("cannot copy a file symlinked outside the directory root", func() {
+	t.Run("Copy", func(t *testing.T) {
+		t.Run("cannot copy a file symlinked outside the directory root", func(t *testing.T) {
 			err := fs.Copy("foo.txt")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
+			require.ErrorIs(t, err, ufs.ErrBadPathResolution)
 		})
 	})
-
-	_ = fs.TruncateRootDirectory()
 }

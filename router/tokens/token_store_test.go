@@ -14,7 +14,7 @@ import (
 func TestTokenIsAcceptedOnce(t *testing.T) {
 	ts := getTokenStore()
 	const key = "token-used-at-once"
-	t.Cleanup(func() { ts.cache.Delete(key) })
+	t.Cleanup(func() { ts.delete(key) })
 
 	var accepted atomic.Int32
 	var wg sync.WaitGroup
@@ -35,27 +35,27 @@ func TestTokenIsAcceptedOnce(t *testing.T) {
 func TestTokenRecordOutlivesExpiry(t *testing.T) {
 	ts := getTokenStore()
 	const key = "token-exp-2h"
-	t.Cleanup(func() { ts.cache.Delete(key) })
+	t.Cleanup(func() { ts.delete(key) })
 	exp := jwt.NumericDate(time.Now().Add(2 * time.Hour))
 
 	require.True(t, ts.IsValidTokenUntil(key, exp))
 	require.False(t, ts.IsValidTokenUntil(key, exp))
 
-	item, ok := ts.cache.Items()[key]
+	expiresAt, ok := ts.expiresAt(key)
 	require.True(t, ok)
-	require.Greater(t, time.Until(time.Unix(0, item.Expiration)), 2*time.Hour)
+	require.Greater(t, time.Until(expiresAt), 2*time.Hour)
 }
 
 // Tokens without an expiry are still burned for the default period.
 func TestTokenWithoutExpiryIsBurned(t *testing.T) {
 	ts := getTokenStore()
 	const key = "token-no-exp"
-	t.Cleanup(func() { ts.cache.Delete(key) })
+	t.Cleanup(func() { ts.delete(key) })
 
 	require.True(t, ts.IsValidTokenUntil(key, nil))
 	require.False(t, ts.IsValidTokenUntil(key, nil))
 
-	item, ok := ts.cache.Items()[key]
+	expiresAt, ok := ts.expiresAt(key)
 	require.True(t, ok)
-	require.Greater(t, time.Until(time.Unix(0, item.Expiration)), 59*time.Minute)
+	require.Greater(t, time.Until(expiresAt), 59*time.Minute)
 }

@@ -4,13 +4,39 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"emperror.dev/errors"
 	"github.com/Jeffail/gabs/v2"
 	"github.com/apex/log"
 	"github.com/buger/jsonparser"
-	"github.com/iancoleman/strcase"
 )
+
+// toSnakeCase converts camelCase, PascalCase, or kebab-case identifiers to
+// snake_case for looking up JSON config keys.
+func toSnakeCase(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	runes := []rune(s)
+	for i, r := range runes {
+		if r == '-' || r == ' ' {
+			if b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			continue
+		}
+		if unicode.IsUpper(r) {
+			if i > 0 && runes[i-1] != '_' && runes[i-1] != '-' && runes[i-1] != ' ' &&
+				(unicode.IsLower(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+				b.WriteByte('_')
+			}
+			b.WriteRune(unicode.ToLower(r))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 // Regex to match anything that has a value matching the format of {{ config.$1 }} which
 // will cause the program to lookup that configuration value from itself and set that
@@ -240,7 +266,7 @@ func (f *ConfigurationFile) LookupConfigurationValue(cfr ConfigurationFileReplac
 
 	var path []string
 	for _, value := range strings.Split(huntPath, ".") {
-		path = append(path, strcase.ToSnake(value))
+		path = append(path, toSnakeCase(value))
 	}
 
 	// Look for the key in the configuration file, and if found return that value to the
