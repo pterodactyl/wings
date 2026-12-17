@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"errors"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
@@ -231,7 +230,7 @@ func validateState(state string) {
 		state != environment.ProcessStartingState &&
 		state != environment.ProcessRunningState &&
 		state != environment.ProcessStoppingState {
-		panic(errors.New(fmt.Sprintf("invalid server state received: %s", state)))
+		panic(fmt.Errorf("invalid server state received: %s", state))
 	}
 }
 

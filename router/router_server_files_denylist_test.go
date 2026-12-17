@@ -168,6 +168,16 @@ func TestFileRoutesRefuseDenylistedPaths(t *testing.T) {
 	// Downloads by token.
 	require.Equal(t, http.StatusForbidden, d.download(t, "/blocked.txt"))
 
+	// Symlinks pointing to denylisted files or directories are also refused.
+	require.NoError(t, os.Symlink("blocked.txt", filepath.Join(d.root, "alias.txt")))
+	require.NoError(t, os.Symlink("protected", filepath.Join(d.root, "protlink")))
+	status, body = d.do(t, http.MethodGet, "/contents?file=/alias.txt", nil)
+	require.Equal(t, http.StatusForbidden, status)
+	require.NotContains(t, string(body), "secret")
+	status, _ = d.do(t, http.MethodGet, "/contents?file=/protlink/a.txt", nil)
+	require.Equal(t, http.StatusForbidden, status)
+	require.Equal(t, http.StatusForbidden, d.download(t, "/alias.txt"))
+
 	// The listing leaves out denied entries and keeps the rest.
 	status, body = d.do(t, http.MethodGet, "/list-directory?directory=/", nil)
 	require.Equal(t, http.StatusOK, status)

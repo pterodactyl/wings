@@ -117,15 +117,27 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 		groupPrefix = strings.Join(h.groups, ".") + "."
 	}
 
-	appendAttr := func(a slog.Attr, prefixed bool) {
+	var appendAttr func(a slog.Attr, prefix string)
+	appendAttr = func(a slog.Attr, prefix string) {
 		a.Value = a.Value.Resolve()
 		if a.Equal(slog.Attr{}) {
 			return
 		}
-		key := a.Key
-		if prefixed && groupPrefix != "" {
-			key = groupPrefix + key
+		if a.Value.Kind() == slog.KindGroup {
+			attrs := a.Value.Group()
+			if len(attrs) == 0 {
+				return
+			}
+			nextPrefix := prefix
+			if a.Key != "" {
+				nextPrefix = prefix + a.Key + "."
+			}
+			for _, ga := range attrs {
+				appendAttr(ga, nextPrefix)
+			}
+			return
 		}
+		key := prefix + a.Key
 		if key == "source" {
 			return
 		}
@@ -137,10 +149,10 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	}
 
 	for _, a := range h.attrs {
-		appendAttr(a, false)
+		appendAttr(a, "")
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		appendAttr(a, true)
+		appendAttr(a, groupPrefix)
 		return true
 	})
 	b.WriteByte('\n')

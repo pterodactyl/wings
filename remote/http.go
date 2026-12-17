@@ -307,7 +307,7 @@ func debugLogRequest(req *http.Request) {
 		headers[k] = []string{"(redacted)"}
 	}
 
-	slog.Debug("making request to external HTTP endpoint",
+	slog.Debug("making request to external HTTP endpoint", //nolint:gosec // debug log of outbound Panel API request
 		"method", req.Method,
 		"endpoint", req.URL.String(),
 		"headers", headers,

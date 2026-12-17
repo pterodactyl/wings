@@ -246,7 +246,7 @@ func (a *Archive) callback(baseDir string, opts ...walkFunc) walkFunc {
 	}
 }
 
-var SkipThis = errors.New("skip this")
+var SkipThis = errors.New("skip this") //nolint:staticcheck // exported sentinel kept for v1.x compatibility
 
 // withFilesCallback pushes only files defined in a.Files to the archive.
 func (a *Archive) withFilesCallback(baseDir string) walkFunc {
