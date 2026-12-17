@@ -442,31 +442,38 @@ func (fs *Filesystem) findCopySuffix(dirfd int, name, extension string) (string,
 // Copy copies a given file to the same location and appends a suffix to the
 // file to indicate that it has been copied.
 func (fs *Filesystem) Copy(p string) error {
+	_, err := fs.CopyWithName(p)
+	return err
+}
+
+// CopyWithName returns the basename actually reserved for the copy, even when
+// simultaneous copies of the same file compete for a suffix.
+func (fs *Filesystem) CopyWithName(p string) (string, error) {
 	dirfd, name, closeFd, err := fs.unixFS.SafePath(p)
 	defer closeFd()
 	if err != nil {
-		return err
+		return "", err
 	}
 	source, err := fs.unixFS.OpenFileat(dirfd, name, ufs.O_RDONLY, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer source.Close()
 	info, err := source.Stat()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if info.IsDir() || !info.Mode().IsRegular() {
 		// If this is a directory or not a regular file, just throw a not-exist error
 		// since anything calling this function should understand what that means.
-		return ufs.ErrNotExist
+		return "", ufs.ErrNotExist
 	}
 	currentSize := info.Size()
 
 	// Check that copying this file wouldn't put the server over its limit, and reserve
 	// the space so that copies happening at the same time cannot each use it.
 	if err := fs.reserveDisk(currentSize); err != nil {
-		return err
+		return "", err
 	}
 	// Release the reservation even if the copy panics, see Write.
 	var used int64
@@ -499,7 +506,7 @@ func (fs *Filesystem) Copy(p string) error {
 			break
 		}
 		if !errors.Is(err, ufs.ErrExist) || i >= 10 {
-			return err
+			return "", err
 		}
 	}
 	// Do not use CopyBuffer here, it is wasteful as the file implements
@@ -512,11 +519,13 @@ func (fs *Filesystem) Copy(p string) error {
 
 	if !fs.isTest {
 		if err := fs.unixFS.Lchownat(dirfd, newName, config.Get().System.User.Uid, config.Get().System.User.Gid); err != nil {
-			return err
+			return "", err
 		}
 	}
-	// Return the error from io.Copy or Close.
-	return err
+	if err != nil {
+		return "", err
+	}
+	return newName, nil
 }
 
 // TruncateRootDirectory removes _all_ files and directories from a server's
