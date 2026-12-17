@@ -192,7 +192,8 @@ func postServerCopyFile(c *gin.Context) {
 	s := ExtractServer(c)
 
 	var data struct {
-		Location string `json:"location"`
+		Location   string `json:"location"`
+		ReturnName bool   `json:"return_name"`
 	}
 	// BindJSON sends 400 if the request fails, all we need to do is return
 	if err := c.BindJSON(&data); err != nil {
@@ -203,11 +204,16 @@ func postServerCopyFile(c *gin.Context) {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
-	if err := s.Filesystem().Copy(data.Location); err != nil {
+	name, err := s.Filesystem().CopyWithName(data.Location)
+	if err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
 
+	if data.ReturnName {
+		c.JSON(http.StatusOK, gin.H{"name": name})
+		return
+	}
 	c.Status(http.StatusNoContent)
 }
 
