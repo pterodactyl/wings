@@ -28,18 +28,6 @@ var ErrNotAttached = errors.New("not attached to instance")
 // to the input of a server process.
 var commandWriteTimeout = time.Second * 10
 
-// A custom console writer that allows us to keep a function blocked until the
-// given stream is properly closed. This does nothing special, only exists to
-// make a noop io.Writer.
-type noopWriter struct{}
-
-var _ io.Writer = noopWriter{}
-
-// Implement the required Write function to satisfy the io.Writer interface.
-func (nw noopWriter) Write(b []byte) (int, error) {
-	return len(b), nil
-}
-
 // Attach attaches to the docker container itself and ensures that we can pipe
 // data in and out of the process stream. This should always be called before
 // you have started the container, but after you've ensured it exists.

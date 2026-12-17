@@ -28,8 +28,3 @@ type serverDoesNotExist struct{}
 func (e *serverDoesNotExist) Error() string {
 	return "server does not exist on remote system"
 }
-
-func IsServerDoesNotExistError(err error) bool {
-	var target *serverDoesNotExist
-	return errors.As(err, &target)
-}

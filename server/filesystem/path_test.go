@@ -23,24 +23,26 @@ func TestFilesystem_Blocks_Symlinks(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist2.txt")))
 	require.NoError(t, os.Symlink(filepath.Join(rfs.root, "/malicious_dir"), filepath.Join(rfs.root, "/server/external_dir")))
 
-	t.Run("Writefile", func(t *testing.T) {
+	t.Run("Write", func(t *testing.T) {
+		payload := []byte("testing")
+
 		t.Run("cannot write to a file symlinked outside the root", func(t *testing.T) {
-			err := fs.Writefile("symlinked.txt", bytes.NewReader([]byte("testing")))
+			err := fs.Write("symlinked.txt", bytes.NewReader(payload), int64(len(payload)), 0o644)
 			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write to a non-existent file symlinked outside the root", func(t *testing.T) {
-			err := fs.Writefile("symlinked_does_not_exist.txt", bytes.NewReader([]byte("testing")))
+			err := fs.Write("symlinked_does_not_exist.txt", bytes.NewReader(payload), int64(len(payload)), 0o644)
 			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write to chained symlinks with target that does not exist outside the root", func(t *testing.T) {
-			err := fs.Writefile("symlinked_does_not_exist2.txt", bytes.NewReader([]byte("testing")))
+			err := fs.Write("symlinked_does_not_exist2.txt", bytes.NewReader(payload), int64(len(payload)), 0o644)
 			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 
 		t.Run("cannot write a file to a directory symlinked outside the root", func(t *testing.T) {
-			err := fs.Writefile("external_dir/foo.txt", bytes.NewReader([]byte("testing")))
+			err := fs.Write("external_dir/foo.txt", bytes.NewReader(payload), int64(len(payload)), 0o644)
 			require.ErrorIs(t, err, ErrBadPathResolution)
 		})
 	})

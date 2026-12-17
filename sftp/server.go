@@ -362,17 +362,6 @@ func handshake(conn net.Conn, config *ssh.ServerConfig, timeout time.Duration) (
 	return sconn, chans, reqs, nil
 }
 
-// AcceptInbound handles an inbound connection to the instance and determines if we should
-// serve the request or not.
-func (c *SFTPServer) AcceptInbound(conn net.Conn, config *ssh.ServerConfig) error {
-	// Before beginning a handshake must be performed on the incoming net.Conn
-	sconn, chans, reqs, err := handshake(conn, config, defaultLimits.handshakeTimeout)
-	if err != nil {
-		return err
-	}
-	return c.handle(sconn, chans, reqs)
-}
-
 // handle serves the channels of an authenticated connection.
 func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) error {
 	defer sconn.Close()
@@ -461,22 +450,6 @@ func (c *SFTPServer) handle(sconn *ssh.ServerConn, chans <-chan ssh.NewChannel, 
 	}
 
 	return nil
-}
-
-// Handle spins up a SFTP server instance for the authenticated user's server allowing
-// them access to the underlying filesystem.
-func (c *SFTPServer) Handle(conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {
-	defer channel.Close()
-
-	handler, err := NewHandler(conn, srv)
-	if err != nil {
-		return err
-	}
-
-	ctx := srv.Sftp().Context(handler.User())
-	defer srv.Sftp().Release(handler.User(), ctx)
-
-	return c.serveSession(ctx, conn, srv, channel, handler)
 }
 
 func (c *SFTPServer) handleSession(ctx context.Context, conn *ssh.ServerConn, srv *server.Server, channel ssh.Channel) error {

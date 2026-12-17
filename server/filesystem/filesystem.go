@@ -386,41 +386,6 @@ func (fs *Filesystem) checkNotDirectory(p string) error {
 	return nil
 }
 
-// Writefile writes a file to the system. If the file does not already exist one
-// will be created. This will also properly recalculate the disk space used by
-// the server when writing new files or modifying existing ones.
-//
-// DEPRECATED: use `Write` instead.
-func (fs *Filesystem) Writefile(p string, r io.Reader) error {
-	if err := fs.checkNotDirectory(p); err != nil {
-		return err
-	}
-
-	// Touch the file and return the handle to it at this point. This will
-	// create or truncate the file, and create any necessary parent directories
-	// if they are missing.
-	file, currentSize, err := fs.openForWrite(p, os.O_RDWR|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("error touching file: %w", err)
-	}
-
-	// Do not use CopyBuffer here, it is wasteful as the file implements
-	// io.ReaderFrom, which causes it to not use the buffer anyways.
-	n, err := io.Copy(file, r)
-	if cerr := file.Close(); err == nil {
-		err = cerr
-	}
-
-	// Adjust the disk usage to account for the old size and the new size of the file.
-	fs.adjustDisk(n - currentSize)
-
-	if err := fs.chownFile(p); err != nil {
-		return fmt.Errorf("error chowning file: %w", err)
-	}
-	// Return the error from io.Copy or Close.
-	return err
-}
-
 func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode os.FileMode) error {
 	clean, err := cleanRelative(p)
 	if err != nil {

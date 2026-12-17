@@ -229,12 +229,6 @@ func (h *Handler) SendClose(code int, reason string) error {
 	return h.Connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
 }
 
-// TokenValid checks if the JWT is still valid.
-func (h *Handler) TokenValid() error {
-	_, err := h.validJwt()
-	return err
-}
-
 // validJwt returns the JWT for the websocket if it is still valid. Callers use
 // the returned token for every permission check while handling a message,
 // rather than loading it again.
