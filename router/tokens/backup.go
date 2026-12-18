@@ -8,10 +8,11 @@ type BackupPayload struct {
 	jwt.RegisteredClaims
 	Scoped
 
-	ServerUuid string `json:"server_uuid"`
-	UserUuid   string `json:"user_uuid"`
-	BackupUuid string `json:"backup_uuid"`
-	UniqueId   string `json:"unique_id"`
+	ServerUuid   string `json:"server_uuid"`
+	UserUuid     string `json:"user_uuid"`
+	BackupUuid   string `json:"backup_uuid"`
+	DownloadName string `json:"download_name,omitempty"`
+	UniqueId     string `json:"unique_id"`
 }
 
 // GetPayload returns the JWT registered claims.

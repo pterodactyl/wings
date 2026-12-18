@@ -3,8 +3,10 @@ package router
 import (
 	"bufio"
 	"errors"
+	"mime"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -15,6 +17,8 @@ import (
 	"github.com/pterodactyl/wings/server/backup"
 	"github.com/pterodactyl/wings/server/filesystem"
 )
+
+var backupDownloadName = regexp.MustCompile(`^[\p{L}\p{M}\p{N}_-]+\.tar\.gz$`)
 
 // Handle a download request for a server backup.
 func getDownloadBackup(c *gin.Context) {
@@ -68,7 +72,12 @@ func getDownloadBackup(c *gin.Context) {
 	defer f.Close()
 
 	c.Header("Content-Length", strconv.Itoa(int(st.Size())))
-	c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(st.Name()))
+	// Older panels only send the UUID. The optional name is for display, never file lookup.
+	name := st.Name()
+	if len(token.DownloadName) <= 255 && backupDownloadName.MatchString(token.DownloadName) {
+		name = token.DownloadName
+	}
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	c.Header("Content-Type", "application/octet-stream")
 
 	_, _ = bufio.NewReader(f).WriteTo(c.Writer)

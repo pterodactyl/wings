@@ -2,11 +2,13 @@ package router
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,19 +99,43 @@ func TestGetDownloadBackup(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(h.backupDir, backupUUID+".tar.gz"), backupContent, 0o600))
 
 	now := time.Now().Add(2 * time.Second)
-	makeToken := func(serverID, userID, backupID string, scope tokens.JwtScope) string {
+	makeNamedToken := func(serverID, userID, backupID string, scope tokens.JwtScope, name string) string {
 		return signDownloadJWT(t, &tokens.BackupPayload{
 			RegisteredClaims: jwt.RegisteredClaims{
 				IssuedAt:  jwt.NewNumericDate(now),
 				ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute)),
 			},
-			Scoped:     tokens.Scoped{Scope: string(scope)},
-			ServerUuid: serverID,
-			UserUuid:   userID,
-			BackupUuid: backupID,
-			UniqueId:   uuid.NewString(),
+			Scoped:       tokens.Scoped{Scope: string(scope)},
+			ServerUuid:   serverID,
+			UserUuid:     userID,
+			BackupUuid:   backupID,
+			DownloadName: name,
+			UniqueId:     uuid.NewString(),
 		})
 	}
+
+	makeToken := func(serverID, userID, backupID string, scope tokens.JwtScope) string {
+		return makeNamedToken(serverID, userID, backupID, scope, "")
+	}
+
+	t.Run("signed display name leaves the stored archive unchanged", func(t *testing.T) {
+		name := "Survival_夜間_2026-12-17_14-30-00Z.tar.gz"
+		w := h.get("/download/backup", makeNamedToken(h.serverUUID, userUUID, backupUUID, tokens.BackupDownload, name))
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, backupContent, w.Body.Bytes())
+		disposition, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+		require.NoError(t, err)
+		assert.Equal(t, "attachment", disposition)
+		assert.Equal(t, name, params["filename"])
+	})
+
+	t.Run("invalid display names fall back to the stored name", func(t *testing.T) {
+		for _, name := range []string{"../other.tar.gz", "other.exe", "bad\r\nname.tar.gz", strings.Repeat("x", 250) + ".tar.gz"} {
+			w := h.get("/download/backup", makeNamedToken(h.serverUUID, userUUID, backupUUID, tokens.BackupDownload, name))
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Contains(t, w.Header().Get("Content-Disposition"), backupUUID+".tar.gz")
+		}
+	})
 
 	t.Run("valid token downloads backup once and rejects replay", func(t *testing.T) {
 		tok := makeToken(h.serverUUID, userUUID, backupUUID, tokens.BackupDownload)
