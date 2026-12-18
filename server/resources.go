@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/system"
 )
@@ -16,6 +17,9 @@ type ResourceUsage struct {
 
 	// Embed the current environment stats into this server specific resource usage struct.
 	environment.Stats
+
+	// The timezone Wings configures for the container's TZ environment variable.
+	Timezone string `json:"timezone,omitempty"`
 
 	// The current server status.
 	State *system.AtomicString `json:"state"`
@@ -35,9 +39,10 @@ func (s *Server) Proc() ResourceUsage {
 	// Store the updated disk usage when requesting process usage.
 	atomic.StoreInt64(&s.resources.Disk, s.Filesystem().CachedUsage())
 	return ResourceUsage{
-		Stats: s.resources.Stats,
-		State: s.resources.State,
-		Disk:  s.resources.Disk,
+		Stats:    s.resources.Stats,
+		Timezone: config.Get().System.Timezone,
+		State:    s.resources.State,
+		Disk:     s.resources.Disk,
 	}
 }
 
