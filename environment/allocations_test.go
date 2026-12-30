@@ -23,8 +23,9 @@ func TestDockerBindingsIspnHandlesRepeatedLoopbackPort(t *testing.T) {
 	a := Allocations{Mappings: map[string][]int{"127.0.0.1": {25565, 25565}}}
 	require.NotPanics(t, func() {
 		out := a.DockerBindings()
-		assert.Empty(t, out[network.MustParsePort("25565/tcp")])
-		assert.Empty(t, out[network.MustParsePort("25565/udp")])
+		assert.NotContains(t, out, network.MustParsePort("25565/tcp"))
+		assert.NotContains(t, out, network.MustParsePort("25565/udp"))
+		assert.Empty(t, a.Exposed())
 	})
 }
 
