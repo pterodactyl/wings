@@ -14,24 +14,26 @@ type LimiterBucket struct {
 }
 
 func (h *Handler) IsThrottled(e Event) bool {
-	l := h.limiter.For(e)
+	name := limiterName(e)
+	l := h.limiter.For(name)
 
 	h.limiter.mu.Lock()
-	defer h.limiter.mu.Unlock()
-
 	if l.Allow() {
-		h.limiter.throttles[e] = false
+		h.limiter.throttles[name] = false
+		h.limiter.mu.Unlock()
 
 		return false
 	}
 
 	// If not allowed, track the throttling and send an event over the wire
 	// if one wasn't already sent in the same throttling period.
-	if v, ok := h.limiter.throttles[e]; !v || !ok {
-		h.limiter.throttles[e] = true
-		h.Logger().WithField("event", e).Debug("throttling websocket due to event volume")
+	notify := !h.limiter.throttles[name]
+	h.limiter.throttles[name] = true
+	h.limiter.mu.Unlock()
 
-		_ = h.unsafeSendJson(&Message{Event: ThrottledEvent, Args: []string{string(e)}})
+	if notify {
+		h.Logger().Debug("throttling websocket due to event volume", "event", e)
+		_ = h.SendThrottled(string(e))
 	}
 
 	return true
@@ -59,6 +61,10 @@ func (l *LimiterBucket) For(e Event) *rate.Limiter {
 	l.mu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if v, ok := l.limits[name]; ok {
+		return v
+	}
 
 	limit, burst := limitValuesFor(e)
 	l.limits[name] = rate.NewLimiter(limit, burst)

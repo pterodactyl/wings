@@ -4,59 +4,86 @@ import (
 	"testing"
 	"time"
 
-	"github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestName(t *testing.T) {
-	g := goblin.Goblin(t)
+func TestConsoleThrottle(t *testing.T) {
+	t.Run("blocks messages once the per-period limit is exceeded", func(t *testing.T) {
+		ct := newConsoleThrottle(1, time.Second)
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+	})
 
-	g.Describe("ConsoleThrottler", func() {
-		g.It("keeps count of the number of overages in a time period", func() {
-			t := newConsoleThrottle(1, time.Second)
-			g.Assert(t.Allow()).IsTrue()
-			g.Assert(t.Allow()).IsFalse()
-			g.Assert(t.Allow()).IsFalse()
-		})
+	t.Run("calls strike once per throttled period", func(t *testing.T) {
+		ct := newConsoleThrottle(1, time.Millisecond*50)
 
-		g.It("calls strike once per time period", func() {
-			t := newConsoleThrottle(1, time.Millisecond*20)
+		var times int
+		ct.strike = func() {
+			times++
+		}
 
-			var times int
-			t.strike = func() {
-				times = times + 1
-			}
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.Equal(t, 1, times)
 
-			t.Allow()
-			t.Allow()
-			t.Allow()
-			time.Sleep(time.Millisecond * 100)
-			t.Allow()
-			t.Reset()
-			t.Allow()
-			t.Allow()
-			t.Allow()
+		time.Sleep(time.Millisecond * 80)
+		assert.True(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.False(t, ct.Allow())
+		assert.Equal(t, 2, times)
+	})
 
-			g.Assert(times).Equal(2)
-		})
+	t.Run("is properly reset", func(t *testing.T) {
+		ct := newConsoleThrottle(10, time.Second)
 
-		g.It("is properly reset", func() {
-			t := newConsoleThrottle(10, time.Second)
-
-			for i := 0; i < 10; i++ {
-				g.Assert(t.Allow()).IsTrue()
-			}
-			g.Assert(t.Allow()).IsFalse()
-			t.Reset()
-			g.Assert(t.Allow()).IsTrue()
-		})
+		for i := 0; i < 10; i++ {
+			assert.True(t, ct.Allow())
+		}
+		assert.False(t, ct.Allow())
+		ct.Reset()
+		assert.True(t, ct.Allow())
 	})
 }
 
+func TestConsoleThrottleAllowBytes(t *testing.T) {
+	// Budget of 4 line units per second.
+	ct := newConsoleThrottle(4, time.Second)
+	var strikes int
+	ct.strike = func() { strikes++ }
+
+	// Lines up to 1024 bytes consume 1 unit.
+	if !ct.AllowBytes(1024) {
+		t.Fatal("expected 1024-byte line (1 unit) to be allowed")
+	}
+	// A 2049-byte line consumes ceil(2049/1024) = 3 units (total 4 of 4).
+	if !ct.AllowBytes(2049) {
+		t.Fatal("expected 2049-byte line (3 units) to fit in remaining budget")
+	}
+	// Next line exceeds budget and triggers strike exactly once.
+	if ct.AllowBytes(1) {
+		t.Fatal("expected line after budget exhaustion to be throttled")
+	}
+	if ct.AllowBytes(1) {
+		t.Fatal("expected subsequent line to remain throttled")
+	}
+	if strikes != 1 {
+		t.Fatalf("expected strike to fire once while throttled, got %d", strikes)
+	}
+
+	// Resetting restores capacity, and a single oversized line (> budget) is rejected.
+	ct.Reset()
+	if ct.AllowBytes(5000) {
+		t.Fatal("expected 5000-byte line (5 units > 4 limit) to be throttled")
+	}
+}
+
 func BenchmarkConsoleThrottle(b *testing.B) {
-	t := newConsoleThrottle(10, time.Millisecond*10)
+	ct := newConsoleThrottle(10, time.Millisecond*10)
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		t.Allow()
+		ct.Allow()
 	}
 }

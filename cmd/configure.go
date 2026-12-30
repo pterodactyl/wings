@@ -3,6 +3,7 @@ package cmd
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,8 +13,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/AlecAivazis/survey/v2"
-	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/spf13/cobra"
 
 	"github.com/pterodactyl/wings/config"
@@ -48,71 +47,73 @@ func init() {
 func configureCmdRun(cmd *cobra.Command, args []string) {
 	if configureArgs.AllowInsecure {
 		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: true, //nolint:gosec // opt-in via --allow-insecure
 		}
 	}
 
-	if _, err := os.Stat(configureArgs.ConfigPath); err == nil && !configureArgs.Override {
-		survey.AskOne(&survey.Confirm{Message: "Override existing configuration file"}, &configureArgs.Override)
+	// The configuration is written to --config-path, or to the global --config
+	// path if only that was given.
+	target := configureArgs.ConfigPath
+	if cmd != nil && !cmd.Flags().Changed("config-path") && cmd.Flags().Changed("config") {
+		target = configPath
+	}
+
+	reader := newPromptReader()
+	if _, err := os.Stat(target); err == nil && !configureArgs.Override {
+		// A failed or interrupted prompt leaves Override false, which aborts below.
+		configureArgs.Override, _ = promptConfirm(reader, "Override existing configuration file", false)
 		if !configureArgs.Override {
 			fmt.Println("Aborting process; a configuration file already exists for this node.")
 			os.Exit(1)
 		}
-	} else if err != nil && !os.IsNotExist(err) {
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		panic(err)
 	}
 
-	var questions []*survey.Question
 	if configureArgs.PanelURL == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "PanelURL",
-			Prompt: &survey.Input{Message: "Panel URL: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					_, err := url.ParseRequestURI(str)
-					return err
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "Panel URL: ", func(str string) error {
+			_, err := url.ParseRequestURI(str)
+			return err
 		})
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
+		}
+		configureArgs.PanelURL = v
 	}
 
 	if configureArgs.Token == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "Token",
-			Prompt: &survey.Input{Message: "API Token: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					if len(str) == 0 {
-						return fmt.Errorf("please provide a valid authentication token")
-					}
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "API Token: ", func(str string) error {
+			if len(str) == 0 {
+				return fmt.Errorf("please provide a valid authentication token")
+			}
+			return nil
 		})
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
+		}
+		configureArgs.Token = v
 	}
 
 	if configureArgs.Node == "" {
-		questions = append(questions, &survey.Question{
-			Name:   "Node",
-			Prompt: &survey.Input{Message: "Node ID: "},
-			Validate: func(ans interface{}) error {
-				if str, ok := ans.(string); ok {
-					if !nodeIdRegex.Match([]byte(str)) {
-						return fmt.Errorf("please provide a valid authentication token")
-					}
-				}
-				return nil
-			},
+		v, err := promptInput(reader, "Node ID: ", func(str string) error {
+			if !nodeIdRegex.MatchString(str) {
+				return fmt.Errorf("please provide a valid node ID")
+			}
+			return nil
 		})
-	}
-
-	if err := survey.Ask(questions, &configureArgs); err != nil {
-		if err == terminal.InterruptErr {
-			return
+		if err != nil {
+			if errors.Is(err, errPromptAborted) {
+				return
+			}
+			panic(err)
 		}
-
-		panic(err)
+		configureArgs.Node = v
 	}
 
 	c := &http.Client{
@@ -124,7 +125,6 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		panic(err)
 	}
 
-	fmt.Printf("%+v", req.Header)
 	fmt.Println(req.URL.String())
 
 	res, err := c.Do(req)
@@ -138,31 +138,69 @@ func configureCmdRun(cmd *cobra.Command, args []string) {
 		fmt.Println("The authentication credentials provided were not valid.")
 		os.Exit(1)
 	} else if res.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(res.Body)
+		b, _ := io.ReadAll(io.LimitReader(res.Body, maxConfigurationResponseSize))
 
 		fmt.Println("An error occurred while processing this request.\n", string(b))
 		os.Exit(1)
 	}
 
-	b, err := io.ReadAll(res.Body)
-
-	cfg, err := config.NewAtPath(configPath)
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxConfigurationResponseSize))
 	if err != nil {
 		panic(err)
 	}
 
-	if err := json.Unmarshal(b, cfg); err != nil {
-		panic(err)
-	}
-
-	// Manually specify the Panel URL as it won't be decoded from JSON.
-	cfg.PanelLocation = configureArgs.PanelURL
-
-	if err = config.WriteToDisk(cfg); err != nil {
-		panic(err)
+	if err := writePanelConfiguration(target, configureArgs.PanelURL, b); err != nil {
+		fmt.Println("Failed to configure wings.\n", err.Error())
+		os.Exit(1)
 	}
 
 	fmt.Println("Successfully configured wings.")
+}
+
+// maxConfigurationResponseSize is the largest node configuration that is read
+// from the Panel.
+const maxConfigurationResponseSize = 1 << 20
+
+// writePanelConfiguration applies the node configuration returned by the Panel
+// to the configuration file at path, keeping any other settings already in it.
+func writePanelConfiguration(path string, panelURL string, body []byte) error {
+	cfg, err := config.Load(path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg, err = config.NewAtPath(path)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Only take the values from the Panel that it is allowed to set.
+	p := cfg.PanelConfiguration()
+	if err := json.Unmarshal(body, &p); err != nil {
+		return err
+	}
+	cfg.ApplyPanelConfiguration(p)
+
+	// The node's mounts are only taken here, where the operator runs configure on
+	// the host, never through a remote update. The data directory stays local so
+	// a stale daemon base in the Panel cannot move existing servers.
+	var host struct {
+		AllowedMounts []string `json:"allowed_mounts"`
+	}
+	if err := json.Unmarshal(body, &host); err != nil {
+		return err
+	}
+	if host.AllowedMounts != nil {
+		cfg.AllowedMounts = host.AllowedMounts
+	}
+
+	// Manually specify the Panel URL as it won't be decoded from JSON.
+	cfg.PanelLocation = panelURL
+
+	// The Panel returns the token itself.
+	if err := cfg.ResolveToken(true); err != nil {
+		return err
+	}
+
+	return config.WriteToDisk(cfg)
 }
 
 func getRequest() (*http.Request, error) {

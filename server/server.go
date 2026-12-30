@@ -5,19 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
+	"errors"
 	"github.com/creasty/defaults"
+	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/events"
+	"github.com/pterodactyl/wings/internal/models"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server/filesystem"
 	"github.com/pterodactyl/wings/system"
@@ -60,6 +62,7 @@ type Server struct {
 	// two installer processes at the same time. This also allows us to cancel a running
 	// installation process, for example when a server is deleted from the panel while the
 	// installer process is still running.
+	stateMu      sync.Mutex
 	installing   *system.AtomicBool
 	transferring *system.AtomicBool
 	restoring    *system.AtomicBool
@@ -74,9 +77,6 @@ type Server struct {
 	sftpBag     *system.ContextBag
 
 	sinks map[system.SinkName]*system.SinkPool
-
-	logSink     *system.SinkPool
-	installSink *system.SinkPool
 }
 
 // New returns a new server instance with a context and all of the default
@@ -97,10 +97,10 @@ func New(client remote.Client) (*Server, error) {
 		},
 	}
 	if err := defaults.Set(&s); err != nil {
-		return nil, errors.Wrap(err, "server: could not set default values for struct")
+		return nil, fmt.Errorf("server: could not set default values for struct: %w", err)
 	}
 	if err := defaults.Set(&s.cfg); err != nil {
-		return nil, errors.Wrap(err, "server: could not set defaults for server configuration")
+		return nil, fmt.Errorf("server: could not set defaults for server configuration: %w", err)
 	}
 	s.resources.State = system.NewAtomicString(environment.ProcessOfflineState)
 	return &s, nil
@@ -114,7 +114,9 @@ func (s *Server) CleanupForDestroy() {
 	s.Events().Destroy()
 	s.DestroyAllSinks()
 	s.Websockets().CancelAll()
+	s.Sftp().CancelAll()
 	s.powerLock.Destroy()
+	models.ForgetServerActivity(s.ID())
 }
 
 // ID returns the UUID for the server instance.
@@ -149,17 +151,18 @@ func (s *Server) Context() context.Context {
 // Returns all of the environment variables that should be assigned to a running
 // server instance.
 func (s *Server) GetEnvironmentVariables() []string {
+	cfg := s.cfg.snapshot()
 	out := []string{
 		// TODO: allow this to be overridden by the user.
 		fmt.Sprintf("TZ=%s", config.Get().System.Timezone),
-		fmt.Sprintf("STARTUP=%s", s.Config().Invocation),
-		fmt.Sprintf("SERVER_MEMORY=%d", s.MemoryLimit()),
-		fmt.Sprintf("SERVER_IP=%s", s.Config().Allocations.DefaultMapping.Ip),
-		fmt.Sprintf("SERVER_PORT=%d", s.Config().Allocations.DefaultMapping.Port),
+		fmt.Sprintf("STARTUP=%s", cfg.Invocation),
+		fmt.Sprintf("SERVER_MEMORY=%d", cfg.Build.MemoryLimit),
+		fmt.Sprintf("SERVER_IP=%s", cfg.Allocations.DefaultMapping.Ip),
+		fmt.Sprintf("SERVER_PORT=%d", cfg.Allocations.DefaultMapping.Port),
 	}
 
 eloop:
-	for k := range s.Config().EnvVars {
+	for k := range cfg.EnvVars {
 		// Don't allow any environment variables that we have already set above.
 		for _, e := range out {
 			if strings.HasPrefix(e, strings.ToUpper(k)+"=") {
@@ -167,14 +170,14 @@ eloop:
 			}
 		}
 
-		out = append(out, fmt.Sprintf("%s=%s", strings.ToUpper(k), s.Config().EnvVars.Get(k)))
+		out = append(out, fmt.Sprintf("%s=%s", strings.ToUpper(k), cfg.EnvVars.Get(k)))
 	}
 
 	return out
 }
 
-func (s *Server) Log() *log.Entry {
-	return log.WithField("server", s.ID())
+func (s *Server) Log() *slog.Logger {
+	return slog.With("server", s.ID())
 }
 
 // Sync syncs the state of the server on the Panel with Wings. This ensures that
@@ -189,11 +192,11 @@ func (s *Server) Sync() error {
 		if err := remote.AsRequestError(err); err != nil && err.StatusCode() == http.StatusNotFound {
 			return &serverDoesNotExist{}
 		}
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	if err := s.SyncWithConfiguration(cfg); err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 
 	// Update the disk space limits for the server whenever the configuration for
@@ -222,24 +225,42 @@ func (s *Server) Sync() error {
 // can be called from scoped where the server may not be fully initialized,
 // therefore other things like the filesystem and environment may not exist yet.
 func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) error {
-	c := Configuration{
+	c := configurationData{
 		CrashDetectionEnabled: config.Get().System.CrashDetection.CrashDetectionEnabled,
 	}
 	if err := json.Unmarshal(cfg.Settings, &c); err != nil {
-		return errors.WithStackIf(err)
+		return err
+	}
+
+	// Only accept a UUID from the Panel, and never allow it to change once the
+	// server has been created.
+	if _, err := uuid.Parse(c.Uuid); err != nil {
+		return errors.New("server: configuration returned by the Panel contains an invalid server uuid")
+	}
+	if id := s.ID(); id != "" && id != c.Uuid {
+		return errors.New("server: configuration returned by the Panel is for a different server")
+	}
+	if cfg.ProcessConfiguration == nil {
+		return errors.New("server: configuration returned by the Panel is missing process configuration")
+	}
+
+	// Filter out any nil startup matchers so console matching never dereferences nil.
+	if len(cfg.ProcessConfiguration.Startup.Done) > 0 {
+		done := make([]*remote.OutputLineMatcher, 0, len(cfg.ProcessConfiguration.Startup.Done))
+		for _, m := range cfg.ProcessConfiguration.Startup.Done {
+			if m != nil {
+				done = append(done, m)
+			}
+		}
+		cfg.ProcessConfiguration.Startup.Done = done
 	}
 
 	s.cfg.mu.Lock()
 	defer s.cfg.mu.Unlock()
 
-	// Lock the new configuration. Since we have the deferred Unlock above we need
-	// to make sure that the NEW configuration object is already locked since that
-	// defer is running on the memory address for "s.cfg.mu" which we're explicitly
-	// changing on the next line.
-	c.mu.Lock()
-
-	//goland:noinspection GoVetCopyLock
-	s.cfg = c
+	// Only replace the values, never the mutex, since other goroutines may be
+	// waiting to acquire it and would never be woken if it were overwritten.
+	s.cfg.configurationData = c
 
 	s.Lock()
 	s.procConfig = cfg.ProcessConfiguration
@@ -268,7 +289,7 @@ func (s *Server) CreateEnvironment() error {
 		// without any dashes.
 		p := filepath.Join(cfg.System.MachineID.Directory, s.ID())
 		machineID := append(bytes.ReplaceAll([]byte(s.ID()), []byte{'-'}, []byte{}), '\n')
-		if err := os.WriteFile(p, machineID, 0o644); err != nil {
+		if err := os.WriteFile(p, machineID, 0o644); err != nil { //nolint:gosec // mounted as /etc/machine-id, which the container user must be able to read
 			return fmt.Errorf("failed to write machine-id (at '%s') for server '%s': %w", p, s.ID(), err)
 		}
 	}
@@ -278,7 +299,9 @@ func (s *Server) CreateEnvironment() error {
 
 // Checks if the server is marked as being suspended or not on the system.
 func (s *Server) IsSuspended() bool {
-	return s.Config().Suspended
+	s.cfg.mu.RLock()
+	defer s.cfg.mu.RUnlock()
+	return s.cfg.Suspended
 }
 
 func (s *Server) ProcessConfiguration() *remote.ProcessConfiguration {
@@ -297,16 +320,16 @@ func (s *Server) Filesystem() *filesystem.Filesystem {
 // instance exists.
 func (s *Server) EnsureDataDirectoryExists() error {
 	if _, err := os.Lstat(s.fs.Path()); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			s.Log().Debug("server: creating root directory and setting permissions")
 			if err := os.MkdirAll(s.fs.Path(), 0o700); err != nil {
-				return errors.WithStack(err)
+				return err
 			}
 			if err := s.fs.Chown("/"); err != nil {
-				s.Log().WithField("error", err).Warn("server: failed to chown server data directory")
+				s.Log().Warn("server: failed to chown server data directory", "error", err)
 			}
 		} else {
-			return errors.WrapIf(err, "server: failed to stat server root directory")
+			return fmt.Errorf("server: failed to stat server root directory: %w", err)
 		}
 	}
 	return nil
@@ -323,7 +346,7 @@ func (s *Server) OnStateChange() {
 
 	// Emit the event to any listeners that are currently registered.
 	if prevState != s.Environment.State() {
-		s.Log().WithField("status", st).Debug("saw server status change event")
+		s.Log().Debug("saw server status change event", "status", st)
 		s.Events().Publish(StatusEvent, st)
 	}
 
@@ -351,7 +374,7 @@ func (s *Server) OnStateChange() {
 					server.Log().Info("did not restart server after crash; occurred too soon after the last")
 				} else {
 					s.PublishConsoleOutputFromDaemon("Server crash was detected but an error occurred while handling it.")
-					server.Log().WithField("error", err).Error("failed to handle server crash")
+					server.Log().Error("failed to handle server crash", "error", err)
 				}
 			}
 		}(s)
@@ -384,6 +407,6 @@ func (s *Server) ToAPIResponse() APIResponse {
 		State:         s.Environment.State(),
 		IsSuspended:   s.IsSuspended(),
 		Utilization:   s.Proc(),
-		Configuration: *s.Config(),
+		Configuration: s.cfg.snapshot(),
 	}
 }

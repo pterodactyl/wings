@@ -2,13 +2,15 @@ package sftp
 
 import (
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
+	"errors"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
@@ -23,6 +25,12 @@ const (
 	PermissionFileCreate      = "file.create"
 	PermissionFileUpdate      = "file.update"
 	PermissionFileDelete      = "file.delete"
+	sftpAttributeExtended     = 1 << 31
+	// maxOpenFiles is the number of files a session may have open at once.
+	maxOpenFiles = 64
+	// maxOpenDirHandles is the number of directory listing handles a session may
+	// keep open concurrently.
+	maxOpenDirHandles = 8
 )
 
 type Handler struct {
@@ -31,13 +39,62 @@ type Handler struct {
 	fs          *filesystem.Filesystem
 	events      *eventHandler
 	permissions []string
-	logger      *log.Entry
+	logger      *slog.Logger
 	ro          bool
+	open        atomic.Int32
+	openDirs    atomic.Int32
+}
+
+// openFile returns a slot for a file opened by the session, or nil if the
+// session already has the most files open that it may.
+func (h *Handler) openFile() *openFile {
+	if h.open.Add(1) > maxOpenFiles {
+		h.open.Add(-1)
+		return nil
+	}
+	return &openFile{release: func() { h.open.Add(-1) }}
+}
+
+// openDir returns a slot for an open directory listing handle, or nil if the
+// session already holds the maximum number of directory handles.
+func (h *Handler) openDir() *openFile {
+	if h.openDirs.Add(1) > maxOpenDirHandles {
+		h.openDirs.Add(-1)
+		return nil
+	}
+	return &openFile{release: func() { h.openDirs.Add(-1) }}
+}
+
+// openFile is a session's slot for an open file, released when it is closed.
+type openFile struct {
+	once    sync.Once
+	release func()
+}
+
+func (f *openFile) close() {
+	if f != nil {
+		f.once.Do(f.release)
+	}
+}
+
+// readerAt is a file opened for reading by a session.
+type readerAt struct {
+	io.ReaderAt
+	slot *openFile
+}
+
+func (r readerAt) Close() error {
+	r.slot.close()
+	if c, ok := r.ReaderAt.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 type quotaWriterAt struct {
 	io.WriterAt
 	server *server.Server
+	slot   *openFile
 }
 
 func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
@@ -53,6 +110,7 @@ func (w quotaWriterAt) WriteAt(p []byte, off int64) (int, error) {
 }
 
 func (w quotaWriterAt) Close() error {
+	w.slot.close()
 	if c, ok := w.WriterAt.(io.Closer); ok {
 		return c.Close()
 	}
@@ -64,7 +122,7 @@ func (w quotaWriterAt) Close() error {
 func NewHandler(sc *ssh.ServerConn, srv *server.Server) (*Handler, error) {
 	uuid, ok := sc.Permissions.Extensions["user"]
 	if !ok {
-		return nil, errors.New("sftp: mismatched Wings and Panel versions — Panel 1.10 is required for this version of Wings.")
+		return nil, errors.New("sftp: mismatched Wings and Panel versions — Panel 1.10 is required for this version of Wings")
 	}
 
 	events := eventHandler{
@@ -79,7 +137,7 @@ func NewHandler(sc *ssh.ServerConn, srv *server.Server) (*Handler, error) {
 		fs:          srv.Filesystem(),
 		events:      &events,
 		ro:          config.Get().System.Sftp.ReadOnly,
-		logger:      log.WithFields(log.Fields{"subsystem": "sftp", "user": uuid, "ip": sc.RemoteAddr()}),
+		logger:      slog.With("subsystem", "sftp", "user", uuid, "ip", sc.RemoteAddr()),
 	}, nil
 }
 
@@ -101,17 +159,25 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if !h.can(PermissionFileReadContent) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	if h.denied(request.Filepath) {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
+	slot := h.openFile()
+	if slot == nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	f, _, err := h.fs.File(request.Filepath)
 	if err != nil {
+		slot.close()
 		if !errors.Is(err, os.ErrNotExist) {
-			h.logger.WithField("error", err).Error("error processing readfile request")
+			h.logger.Error("error processing readfile request", "error", err)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return nil, sftp.ErrSSHFxNoSuchFile
 	}
-	return f, nil
+	return readerAt{ReaderAt: f, slot: slot}, nil
 }
 
 // Filewrite handles the write actions for a file on the system.
@@ -119,7 +185,10 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if h.ro {
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
-	l := h.logger.WithField("source", request.Filepath)
+	if h.denied(request.Filepath) {
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
+	l := h.logger.With("source", request.Filepath)
 	// If the user doesn't have enough space left on the server it should respond with an
 	// error since we won't be letting them write this file to the disk.
 	if !h.fs.HasSpaceAvailable(false) {
@@ -134,7 +203,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	_, sterr := h.fs.Stat(request.Filepath)
 	if sterr != nil {
 		if !errors.Is(sterr, os.ErrNotExist) {
-			l.WithField("error", sterr).Error("error while getting file reader")
+			l.Error("error while getting file reader", "error", sterr)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		permission = PermissionFileCreate
@@ -145,20 +214,48 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if !h.can(permission) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	slot := h.openFile()
+	if slot == nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
 	f, err := h.fs.Touch(request.Filepath, os.O_RDWR|os.O_TRUNC)
 	if err != nil {
-		l.WithField("flags", request.Flags).WithField("error", err).Error("failed to open existing file on system")
+		slot.close()
+		l.Error("failed to open existing file on system", "flags", request.Flags, "error", err)
 		return nil, sftp.ErrSSHFxFailure
 	}
 	// Chown may or may not have been called in the touch function, so always do
 	// it at this point to avoid the file being improperly owned.
-	_ = h.fs.Chown(request.Filepath)
+	_ = h.fs.ChownOne(request.Filepath)
 	event := server.ActivitySftpWrite
 	if permission == PermissionFileCreate {
 		event = server.ActivitySftpCreate
 	}
 	h.events.MustLog(event, FileAction{Entity: request.Filepath})
-	return quotaWriterAt{WriterAt: f, server: h.server}, nil
+	return quotaWriterAt{WriterAt: f, server: h.server, slot: slot}, nil
+}
+
+func setstatMode(request *sftp.Request) (os.FileMode, error) {
+	// pkg/sftp allocates the client-provided extended attribute count before
+	// validating the remaining packet length. Reject it before parsing to avoid
+	// allowing a small packet to request an effectively unbounded allocation.
+	if request.Flags&sftpAttributeExtended != 0 {
+		return 0, sftp.ErrSSHFxBadMessage
+	}
+	attrs := request.Attributes()
+	if attrs == nil {
+		return 0, sftp.ErrSSHFxBadMessage
+	}
+	mode := attrs.FileMode().Perm()
+	// If the client passes an invalid FileMode just use the default 0644.
+	if mode == 0o000 {
+		mode = os.FileMode(0o644)
+	}
+	// Force directories to be 0755.
+	if attrs.FileMode().IsDir() {
+		mode = 0o755
+	}
+	return mode, nil
 }
 
 // Filecmd hander for basic SFTP system calls related to files, but not anything to do with reading
@@ -167,9 +264,12 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	if h.ro {
 		return sftp.ErrSSHFxOpUnsupported
 	}
-	l := h.logger.WithField("source", request.Filepath)
+	if h.denied(request.Filepath) || (request.Target != "" && h.denied(request.Target)) {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	l := h.logger.With("source", request.Filepath)
 	if request.Target != "" {
-		l = l.WithField("target", request.Target)
+		l = l.With("target", request.Target)
 	}
 
 	switch request.Method {
@@ -179,23 +279,38 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileUpdate) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		mode := request.Attributes().FileMode().Perm()
-		// If the client passes an invalid FileMode just use the default 0644.
-		if mode == 0o000 {
-			mode = os.FileMode(0o644)
+		if request.Flags&sftpAttributeExtended != 0 {
+			return sftp.ErrSSHFxBadMessage
 		}
-		// Force directories to be 0755.
-		if request.Attributes().FileMode().IsDir() {
-			mode = 0o755
+		attrs := request.Attributes()
+		if attrs == nil {
+			return sftp.ErrSSHFxBadMessage
 		}
-		if err := h.fs.Chmod(request.Filepath, mode); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return sftp.ErrSSHFxNoSuchFile
+		flags := request.AttrFlags()
+		if flags.Permissions {
+			mode, err := setstatMode(request)
+			if err != nil {
+				return err
 			}
-			l.WithField("error", err).Error("failed to perform setstat on item")
-			return sftp.ErrSSHFxFailure
+			if err := h.fs.Chmod(request.Filepath, mode); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return sftp.ErrSSHFxNoSuchFile
+				}
+				l.Error("failed to perform setstat on item", "error", err)
+				return sftp.ErrSSHFxFailure
+			}
 		}
-		break
+		if flags.Acmodtime {
+			atime := time.Unix(int64(attrs.Atime), 0)
+			mtime := time.Unix(int64(attrs.Mtime), 0)
+			if err := h.fs.Chtimes(request.Filepath, atime, mtime); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return sftp.ErrSSHFxNoSuchFile
+				}
+				l.Error("failed to update timestamps on item", "error", err)
+				return sftp.ErrSSHFxFailure
+			}
+		}
 	// Support renaming a file (aka Move).
 	case "Rename":
 		if !h.can(PermissionFileUpdate) {
@@ -205,11 +320,10 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
-			l.WithField("error", err).Error("failed to rename file")
+			l.Error("failed to rename file", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpRename, FileAction{Entity: request.Filepath, Target: request.Target})
-		break
 	// Handle deletion of a directory. This will properly delete all of the files and
 	// folders within that directory if it is not already empty (unlike a lot of SFTP
 	// clients that must delete each file individually).
@@ -219,7 +333,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		}
 		p := filepath.Clean(request.Filepath)
 		if err := h.fs.Delete(p); err != nil {
-			l.WithField("error", err).Error("failed to remove directory")
+			l.Error("failed to remove directory", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
@@ -232,11 +346,10 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		name := strings.Split(filepath.Clean(request.Filepath), "/")
 		p := strings.Join(name[0:len(name)-1], "/")
 		if err := h.fs.CreateDirectory(name[len(name)-1], p); err != nil {
-			l.WithField("error", err).Error("failed to create directory")
+			l.Error("failed to create directory", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpCreateDirectory, FileAction{Entity: request.Filepath})
-		break
 	// Support creating symlinks between files. The source and target must resolve within
 	// the server home directory.
 	case "Symlink":
@@ -244,10 +357,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		if err := h.fs.Symlink(request.Filepath, request.Target); err != nil {
-			l.WithField("target", request.Target).WithField("error", err).Error("failed to create symlink")
+			l.Error("failed to create symlink", "target", request.Target, "error", err)
 			return sftp.ErrSSHFxFailure
 		}
-		break
 	// Called when deleting a file.
 	case "Remove":
 		if !h.can(PermissionFileDelete) {
@@ -257,7 +369,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
-			l.WithField("error", err).Error("failed to remove a file")
+			l.Error("failed to remove a file", "error", err)
 			return sftp.ErrSSHFxFailure
 		}
 		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
@@ -273,11 +385,21 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	// Not failing here is intentional. We still made the file, it is just owned incorrectly
 	// and will likely cause some issues. There is no logical check for if the file was removed
 	// because both of those cases (Rmdir, Remove) have an explicit return rather than break.
-	if err := h.fs.Chown(target); err != nil {
-		l.WithField("error", err).Warn("error chowning file")
+	if err := h.fs.ChownOne(target); err != nil {
+		l.Warn("error chowning file", "error", err)
 	}
 
 	return sftp.ErrSSHFxOk
+}
+
+type dirListerAt struct {
+	ListerAt
+	slot *openFile
+}
+
+func (l dirListerAt) Close() error {
+	l.slot.close()
+	return nil
 }
 
 // Filelist is the handler for SFTP filesystem list calls. This will handle calls to list the contents of
@@ -289,25 +411,45 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 
 	switch request.Method {
 	case "List":
-		entries, err := h.fs.ReadDirStat(request.Filepath)
-		if err != nil {
-			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
+		slot := h.openDir()
+		if slot == nil {
 			return nil, sftp.ErrSSHFxFailure
 		}
-		return ListerAt(entries), nil
+		entries, err := h.fs.ReadDirStat(request.Filepath)
+		if err != nil {
+			slot.close()
+			h.logger.Error("error while listing directory", "source", request.Filepath, "error", err)
+			return nil, sftp.ErrSSHFxFailure
+		}
+		visible := entries[:0:0]
+		for _, e := range entries {
+			p := filepath.Join(request.Filepath, e.Name())
+			if e.IsDir() {
+				p += "/"
+			}
+			if !h.denied(p) {
+				visible = append(visible, e)
+			}
+		}
+		return dirListerAt{ListerAt: ListerAt(visible), slot: slot}, nil
 	case "Stat":
 		st, err := h.fs.Stat(request.Filepath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, sftp.ErrSSHFxNoSuchFile
 			}
-			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error performing stat on file")
+			h.logger.Error("error performing stat on file", "source", request.Filepath, "error", err)
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return ListerAt([]os.FileInfo{st.FileInfo}), nil
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
+}
+
+// denied reports whether any of the paths is on the server's file denylist.
+func (h *Handler) denied(paths ...string) bool {
+	return h.fs != nil && h.fs.IsIgnored(paths...) != nil
 }
 
 // Determines if a user has permission to perform a specific action on the SFTP server. These

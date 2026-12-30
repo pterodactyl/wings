@@ -9,10 +9,22 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/pterodactyl/wings/internal/progress"
 )
+
+const maxTransferResponseSize = 1 << 20
+
+var transferHTTPClient = sync.OnceValue(func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 5 * time.Minute
+	return &http.Client{
+		Transport: transport,
+		Timeout:   0,
+	}
+})
 
 // PushArchiveToTarget POSTs the archive to the target node and returns the
 // response body.
@@ -49,26 +61,24 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 
 	// Create a new request using the pipe as the body.
 	body, writer := io.Pipe()
-	defer body.Close()
-	defer writer.Close()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
+		_ = body.Close()
+		_ = writer.Close()
 		return nil, err
 	}
 	req.Header.Set("Authorization", token)
 
 	// Create a new multipart writer that writes the archive to the pipe.
 	mp := multipart.NewWriter(writer)
-	defer mp.Close()
 	req.Header.Set("Content-Type", mp.FormDataContentType())
 
 	// Create a new goroutine to write the archive to the pipe used by the
 	// multipart writer.
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		defer close(errChan)
 		defer writer.Close()
-		defer mp.Close()
 
 		src, pw := io.Pipe()
 		defer src.Close()
@@ -79,13 +89,17 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 
 		dest, err := mp.CreateFormFile("archive", "archive.tar.gz")
 		if err != nil {
+			_ = mp.Close()
 			errChan <- errors.New("failed to create form file")
 			return
 		}
 
-		ch := make(chan error)
+		ch := make(chan error, 1)
 		go func() {
 			defer close(ch)
+			// Closing src on exit ensures a.Stream unblocks immediately if the
+			// destination stops reading from the HTTP pipe.
+			defer src.Close()
 
 			if _, err := io.Copy(dest, tee); err != nil {
 				ch <- fmt.Errorf("failed to stream archive to destination: %w", err)
@@ -95,23 +109,26 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 			t.Log().Debug("finished copying dest to tee")
 		}()
 
-		if err := a.Stream(ctx, pw); err != nil {
-			errChan <- errors.New("failed to stream archive to pipe")
+		streamErr := a.Stream(ctx, pw)
+		// Close the pipe writer so the copy goroutine sees EOF and finishes.
+		_ = pw.Close()
+		copyErr := <-ch
+
+		if streamErr != nil {
+			_ = mp.Close()
+			errChan <- fmt.Errorf("failed to stream archive to pipe: %w", streamErr)
 			return
 		}
 		t.Log().Debug("finished streaming archive to pipe")
 
-		// Close the pipe writer early to release resources and ensure that the data gets flushed.
-		_ = pw.Close()
-
-		// Wait for the copy to finish before we continue.
-		t.Log().Debug("waiting on copy to finish")
-		if err := <-ch; err != nil {
-			errChan <- err
+		if copyErr != nil {
+			_ = mp.Close()
+			errChan <- copyErr
 			return
 		}
 
 		if err := mp.WriteField("checksum", hex.EncodeToString(h.Sum(nil))); err != nil {
+			_ = mp.Close()
 			errChan <- errors.New("failed to stream checksum")
 			return
 		}
@@ -120,45 +137,48 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 		t.SendMessage("Finished streaming archive to destination.")
 
 		if err := mp.Close(); err != nil {
-			t.Log().WithError(err).Error("error while closing multipart writer")
+			t.Log().Error("error while closing multipart writer", "error", err)
 		}
 		t.Log().Debug("closed multipart writer")
 	}()
 
+	// Ensure the streaming goroutines have exited before PushArchiveToTarget returns.
+	cleanupStream := func() {
+		cancel()
+		_ = body.Close()
+		<-errChan
+	}
+
 	t.Log().Debug("sending archive to destination")
-	client := http.Client{Timeout: 0}
-	res, err := client.Do(req)
+	res, err := transferHTTPClient().Do(req)
 	if err != nil {
+		cleanupStream()
 		t.Log().Debug("error while sending archive to destination")
 		return nil, err
 	}
+	defer res.Body.Close()
+
 	if res.StatusCode != http.StatusOK {
+		cleanupStream()
 		return nil, fmt.Errorf("unexpected status code from destination: %d", res.StatusCode)
 	}
 	t.Log().Debug("waiting for stream to complete")
 	select {
 	case <-ctx.Done():
+		cleanupStream()
 		return nil, ctx.Err()
 	case err2 := <-errChan:
+		_ = body.Close()
 		t.Log().Debug("stream completed")
-		if err != nil || err2 != nil {
-			if err == context.Canceled {
-				return nil, err
-			}
-
-			t.Log().WithError(err).Debug("failed to send archive to destination")
-			return nil, fmt.Errorf("http error: %w, multipart error: %v", err, err2)
+		if err2 != nil {
+			t.Log().Debug("failed to send archive to destination", "error", err2)
+			return nil, fmt.Errorf("multipart error: %w", err2)
 		}
-		defer res.Body.Close()
 		t.Log().Debug("received response from destination")
 
-		v, err := io.ReadAll(res.Body)
+		v, err := io.ReadAll(io.LimitReader(res.Body, maxTransferResponseSize))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
-		}
-
-		if res.StatusCode != http.StatusOK {
-			return nil, errors.New(string(v))
 		}
 
 		return v, nil

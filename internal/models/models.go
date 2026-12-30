@@ -3,8 +3,6 @@ package models
 import (
 	"database/sql"
 	"encoding/json"
-
-	"emperror.dev/errors"
 )
 
 type JsonNullString struct {
@@ -22,7 +20,7 @@ func (v JsonNullString) MarshalJSON() ([]byte, error) {
 func (v *JsonNullString) UnmarshalJSON(data []byte) error {
 	var s *string
 	if err := json.Unmarshal(data, &s); err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 	if s != nil {
 		v.String = *s

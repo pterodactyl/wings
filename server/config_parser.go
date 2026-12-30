@@ -1,19 +1,20 @@
 package server
 
 import (
+	"os"
 	"runtime"
 
-	"emperror.dev/errors"
-	"github.com/gammazero/workerpool"
+	"errors"
+	"golang.org/x/sync/errgroup"
 
-	"github.com/pterodactyl/wings/internal/ufs"
 	"github.com/pterodactyl/wings/parser"
 )
 
 // UpdateConfigurationFiles updates all the defined configuration files for
 // a server automatically to ensure that they always use the specified values.
 func (s *Server) UpdateConfigurationFiles() {
-	pool := workerpool.New(runtime.NumCPU())
+	var g errgroup.Group
+	g.SetLimit(runtime.NumCPU())
 
 	s.Log().Debug("acquiring process configuration files...")
 	files := s.ProcessConfiguration().ConfigurationFiles
@@ -21,28 +22,49 @@ func (s *Server) UpdateConfigurationFiles() {
 	for _, cf := range files {
 		f := cf
 
-		pool.Submit(func() {
+		g.Go(func() error {
+			// Carry on with the other files if updating this one panics.
+			defer func() {
+				if r := recover(); r != nil {
+					s.Log().Error("recovered from panic while updating configuration file", "file_name", f.FileName, "panic", r)
+				}
+			}()
+
 			if f.Parser == parser.File {
-				if _, err := s.Filesystem().UnixFS().Stat(f.FileName); errors.Is(err, ufs.ErrNotExist) {
-					s.Log().WithField("file_name", f.FileName).Debug("skipping text configuration file that does not exist yet")
-					return
+				if _, err := s.Filesystem().StatInfo(f.FileName); errors.Is(err, os.ErrNotExist) {
+					s.Log().Debug("skipping text configuration file that does not exist yet", "file_name", f.FileName)
+					return nil
 				}
 			}
 
-			file, err := s.Filesystem().UnixFS().Touch(f.FileName, ufs.O_RDWR|ufs.O_CREATE, 0o644)
+			// Writes to the file count against the server's disk limit.
+			file, err := s.Filesystem().Touch(f.FileName, os.O_RDWR|os.O_CREATE)
 			if err != nil {
-				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to open file for configuration")
-				return
+				s.Log().Error("failed to open file for configuration", "file_name", f.FileName, "error", err)
+				return nil
 			}
-			defer file.Close()
+			closed := false
+			defer func() {
+				if !closed {
+					_ = file.Close()
+				}
+			}()
 
 			if err := f.Parse(file); err != nil {
-				s.Log().WithField("error", err).Error("failed to parse and update server configuration file")
+				s.Log().Error("failed to parse and update server configuration file", "error", err)
+			}
+			closed = true
+			if err := file.Close(); err != nil {
+				s.Log().Error("failed to close configuration file", "file_name", f.FileName, "error", err)
+			}
+			if err := s.Filesystem().Chown(f.FileName); err != nil {
+				s.Log().Warn("failed to set the owner of configuration file", "file_name", f.FileName, "error", err)
 			}
 
-			s.Log().WithField("file_name", f.FileName).Debug("finished processing server configuration file")
+			s.Log().Debug("finished processing server configuration file", "file_name", f.FileName)
+			return nil
 		})
 	}
 
-	pool.StopWait()
+	_ = g.Wait()
 }

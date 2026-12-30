@@ -3,14 +3,13 @@ package remote
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
 
-	"github.com/pterodactyl/wings/internal/models"
-
-	"emperror.dev/errors"
-	"github.com/apex/log"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/pterodactyl/wings/internal/models"
 )
 
 const (
@@ -31,8 +30,8 @@ func (c *client) GetServers(ctx context.Context, limit int) ([]RawServerData, er
 	var mu sync.Mutex
 	if meta.LastPage > 1 {
 		g, ctx := errgroup.WithContext(ctx)
+		g.SetLimit(8)
 		for page := meta.CurrentPage + 1; page <= meta.LastPage; page++ {
-			page := page
 			g.Go(func() error {
 				ps, _, err := c.getServersPaged(ctx, int(page), limit)
 				if err != nil {
@@ -62,7 +61,7 @@ func (c *client) GetServers(ctx context.Context, limit int) ([]RawServerData, er
 func (c *client) ResetServersState(ctx context.Context) error {
 	res, err := c.Post(ctx, "/servers/reset", nil)
 	if err != nil {
-		return errors.WrapIf(err, "remote: failed to reset server state on Panel")
+		return fmt.Errorf("remote: failed to reset server state on Panel: %w", err)
 	}
 	_ = res.Body.Close()
 	return nil
@@ -133,7 +132,7 @@ func (c *client) ValidateSftpCredentials(ctx context.Context, request SftpAuthRe
 	res, err := c.Post(ctx, "/sftp/auth", request)
 	if err != nil {
 		if err := AsRequestError(err); err != nil && (err.StatusCode() >= 400 && err.StatusCode() < 500) {
-			log.WithFields(log.Fields{"subsystem": "sftp", "username": request.User, "ip": request.IP}).Warn(err.Error())
+			slog.Warn(err.Error(), "subsystem", "sftp", "username", request.User, "ip", request.IP)
 			return auth, &SftpInvalidCredentialsError{}
 		}
 		return auth, err
@@ -184,7 +183,7 @@ func (c *client) SendRestorationStatus(ctx context.Context, backup string, succe
 func (c *client) SendActivityLogs(ctx context.Context, activity []models.Activity) error {
 	resp, err := c.Post(ctx, "/activity", d{"data": activity})
 	if err != nil {
-		return errors.WithStackIf(err)
+		return err
 	}
 	_ = resp.Body.Close()
 	return nil

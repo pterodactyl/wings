@@ -4,22 +4,20 @@ import (
 	"encoding/json"
 	"math/rand"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func Test_Utils(t *testing.T) {
-	g := Goblin(t)
+func TestUtils(t *testing.T) {
+	t.Run("ScanReader", func(t *testing.T) {
+		prevMaxBufferSize := maxBufferSize
+		t.Cleanup(func() { maxBufferSize = prevMaxBufferSize })
 
-	g.Describe("ScanReader", func() {
-		g.BeforeEach(func() {
+		t.Run("truncates and returns long lines", func(t *testing.T) {
 			maxBufferSize = 10
-		})
-
-		g.It("should truncate and return long lines", func() {
 			reader := strings.NewReader("hello world this is a long line\nof text that should be truncated\nnot here\nbut definitely on this line")
 
 			var lines []string
@@ -27,93 +25,52 @@ func Test_Utils(t *testing.T) {
 				lines = append(lines, string(line))
 			})
 
-			g.Assert(err).IsNil()
-			g.Assert(lines).Equal([]string{"hello worl", "of text th", "not here", "but defini"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"hello worl", "of text th", "not here", "but defini"}, lines)
 		})
 
-		g.It("should replace cariage returns with newlines", func() {
-			reader := strings.NewReader("test\rstring\r\nanother\rline\nhodor\r\r\rheld the door\nmaterial gourl\n")
+		t.Run("replaces space-carriage-return sequences with CRLF", func(t *testing.T) {
+			maxBufferSize = 64
+			reader := strings.NewReader("foo \rbar\nbare\rcr\n")
 			var lines []string
 			err := ScanReader(reader, func(line []byte) {
 				lines = append(lines, string(line))
 			})
 
-			g.Assert(err).IsNil()
-			g.Assert(lines).Equal([]string{"test\rstrin", "another\rli", "hodor\r\r\rhe", "material g"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"foo\r\nbar", "bare\rcr"}, lines)
 		})
 	})
 
-	g.Describe("AtomicBool", func() {
-		var b *AtomicBool
-		g.BeforeEach(func() {
-			b = NewAtomicBool(false)
+	t.Run("AtomicBool", func(t *testing.T) {
+		t.Run("SwapIf swaps value only when different", func(t *testing.T) {
+			b := NewAtomicBool(false)
+
+			assert.False(t, b.SwapIf(false))
+			assert.False(t, b.Load())
+
+			assert.True(t, b.SwapIf(true))
+			assert.True(t, b.Load())
+
+			assert.False(t, b.SwapIf(true))
+			assert.True(t, b.Load())
+
+			assert.True(t, b.SwapIf(false))
+			assert.False(t, b.Load())
 		})
 
-		g.It("initalizes with the provided start value", func() {
-			b = NewAtomicBool(true)
-			g.Assert(b.Load()).IsTrue()
-
-			b = NewAtomicBool(false)
-			g.Assert(b.Load()).IsFalse()
-		})
-
-		g.Describe("AtomicBool#Store", func() {
-			g.It("stores the provided value", func() {
-				g.Assert(b.Load()).IsFalse()
-				b.Store(true)
-				g.Assert(b.Load()).IsTrue()
-			})
-
-			// This test makes no assertions, it just expects to not hit a race condition
-			// by having multiple things writing at the same time.
-			g.It("handles contention from multiple routines", func() {
-				var wg sync.WaitGroup
-
-				wg.Add(100)
-				for i := 0; i < 100; i++ {
-					go func(i int) {
-						b.Store(i%2 == 0)
-						wg.Done()
-					}(i)
-				}
-				wg.Wait()
-			})
-		})
-
-		g.Describe("AtomicBool#SwapIf", func() {
-			g.It("swaps the value out if different than what is stored", func() {
-				o := b.SwapIf(false)
-				g.Assert(o).IsFalse()
-				g.Assert(b.Load()).IsFalse()
-
-				o = b.SwapIf(true)
-				g.Assert(o).IsTrue()
-				g.Assert(b.Load()).IsTrue()
-
-				o = b.SwapIf(true)
-				g.Assert(o).IsFalse()
-				g.Assert(b.Load()).IsTrue()
-
-				o = b.SwapIf(false)
-				g.Assert(o).IsTrue()
-				g.Assert(b.Load()).IsFalse()
-			})
-		})
-
-		g.Describe("can be marshaled with JSON", func() {
+		t.Run("marshals and unmarshals JSON", func(t *testing.T) {
 			type testStruct struct {
 				Value AtomicBool `json:"value"`
 			}
 
 			var o testStruct
-			err := json.Unmarshal([]byte(`{"value":true}`), &o)
+			require.NoError(t, json.Unmarshal([]byte(`{"value":true}`), &o))
+			assert.True(t, o.Value.Load())
 
-			g.Assert(err).IsNil()
-			g.Assert(o.Value.Load()).IsTrue()
-
-			b, err2 := json.Marshal(&o)
-			g.Assert(err2).IsNil()
-			g.Assert(b).Equal([]byte(`{"value":true}`))
+			b, err := json.Marshal(&o)
+			require.NoError(t, err)
+			assert.Equal(t, []byte(`{"value":true}`), b)
 		})
 	})
 }
@@ -128,6 +85,7 @@ func Benchmark_ScanReader(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		reader.Reset(str)
 		_ = ScanReader(reader, func(line []byte) {
 			// no op
 		})

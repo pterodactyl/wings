@@ -2,10 +2,8 @@ package transfer
 
 import (
 	"context"
+	"log/slog"
 	"time"
-
-	"github.com/apex/log"
-	"github.com/mitchellh/colorstring"
 
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/system"
@@ -109,20 +107,20 @@ func (t *Transfer) SetStatus(s Status) {
 func (t *Transfer) SendMessage(v string) {
 	t.Server.Events().Publish(
 		server.TransferLogsEvent,
-		colorstring.Color("[yellow][bold]"+time.Now().Format(time.RFC1123)+" [Transfer System] [Source Node]:[default] "+v),
+		"\x1b[33m\x1b[1m"+time.Now().Format(time.RFC1123)+" [Transfer System] [Source Node]:\x1b[39m "+v,
 	)
 }
 
 // Error logs an error that occurred on the source node.
 func (t *Transfer) Error(err error, v string) {
-	t.Log().WithError(err).Error(v)
+	t.Log().Error(v, "error", err)
 	t.SendMessage(v)
 }
 
 // Log returns a logger for the transfer.
-func (t *Transfer) Log() *log.Entry {
+func (t *Transfer) Log() *slog.Logger {
 	if t.Server == nil {
-		return log.WithField("subsystem", "transfer")
+		return slog.With("subsystem", "transfer")
 	}
-	return t.Server.Log().WithField("subsystem", "transfer")
+	return t.Server.Log().With("subsystem", "transfer")
 }

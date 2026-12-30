@@ -5,18 +5,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/google/uuid"
 
+	"github.com/pterodactyl/wings/config"
+	wnet "github.com/pterodactyl/wings/internal/network"
 	"github.com/pterodactyl/wings/server"
 )
 
@@ -26,33 +31,35 @@ func init() {
 	dialer := &net.Dialer{
 		LocalAddr: nil,
 		Timeout:   time.Second * 30,
+		// Check every address immediately before connecting to it, since the
+		// destination is resolved again when dialing.
+		ControlContext: checkConnection,
 	}
 
 	trnspt := http.DefaultTransport.(*http.Transport).Clone()
+	// Always connect directly, so that every destination is checked.
+	trnspt.Proxy = nil
+	// Store the file exactly as it is served. Asking for a compressed response
+	// would also hide the length of the file, which is needed to write it.
+	trnspt.DisableCompression = true
 	trnspt.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := dialer.DialContext(ctx, network, addr)
+		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
-			return nil, errors.WithStack(err)
+			return nil, err
 		}
-
-		ipStr, _, err := net.SplitHostPort(c.RemoteAddr().String())
-		if err != nil {
-			return c, errors.WithStack(err)
+		// Refuse the destination if any of its addresses are internal, or if it
+		// cannot be resolved.
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			slog.Debug("downloader: failed to resolve remote file host", "host", host, "error", err)
+			return nil, ErrInvalidIPAddress
 		}
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			return c, errors.WithStack(ErrInvalidIPAddress)
-		}
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-			return c, errors.WithStack(ErrInternalResolution)
-		}
-		for _, block := range internalRanges {
-			if !block.Contains(ip) {
-				continue
+		for _, ip := range ips {
+			if isBlocked(host, ip) {
+				return nil, ErrInternalResolution
 			}
-			return c, errors.WithStack(ErrInternalResolution)
 		}
-		return c, nil
+		return dialer.DialContext(context.WithValue(ctx, dialHostKey{}, host), network, addr)
 	}
 
 	client = &http.Client{
@@ -73,6 +80,34 @@ func init() {
 	}
 }
 
+// dialHostKey is the context key for the host name a connection is being made
+// to, which is checked against the allowlist when the connection is made.
+type dialHostKey struct{}
+
+// checkConnection is called with the address a connection is about to be made
+// to, and refuses to connect to any internal address.
+func checkConnection(ctx context.Context, _ string, address string, _ syscall.RawConn) error {
+	ipStr, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return ErrInternalResolution
+	}
+	host, _ := ctx.Value(dialHostKey{}).(string)
+	if isBlocked(host, ip) {
+		return ErrInternalResolution
+	}
+	return nil
+}
+
+// isBlocked reports whether connecting to the address, resolved from the host,
+// is refused because it is internal and not allowed by the operator.
+func isBlocked(host string, ip netip.Addr) bool {
+	return wnet.IsInternal(ip) && !wnet.IsAllowed(config.Get().Api.RemoteDownloadAllowlist, host, ip)
+}
+
 var instance = &Downloader{
 	// Tracks all the active downloads.
 	downloadCache: make(map[string]*Download),
@@ -82,22 +117,10 @@ var instance = &Downloader{
 	serverCache: make(map[string][]string),
 }
 
-// Internal IP ranges that should be blocked if the resource requested resolves within.
-var internalRanges = []*net.IPNet{
-	mustParseCIDR("127.0.0.1/8"),
-	mustParseCIDR("10.0.0.0/8"),
-	mustParseCIDR("172.16.0.0/12"),
-	mustParseCIDR("192.168.0.0/16"),
-	mustParseCIDR("169.254.0.0/16"),
-	mustParseCIDR("::1/128"),
-	mustParseCIDR("fe80::/10"),
-	mustParseCIDR("fc00::/7"),
-}
-
-const (
-	ErrInternalResolution = errors.Sentinel("downloader: destination resolves to internal network location")
-	ErrInvalidIPAddress   = errors.Sentinel("downloader: invalid IP address")
-	ErrDownloadFailed     = errors.Sentinel("downloader: download request failed")
+var (
+	ErrInternalResolution = errors.New("downloader: destination resolves to internal network location")
+	ErrInvalidIPAddress   = errors.New("downloader: invalid IP address")
+	ErrDownloadFailed     = errors.New("downloader: download request failed")
 )
 
 type Counter struct {
@@ -126,6 +149,7 @@ type Download struct {
 	req        DownloadRequest
 	server     *server.Server
 	progress   float64
+	canceled   bool
 	cancelFunc *context.CancelFunc
 }
 
@@ -162,8 +186,7 @@ func ByID(dlid string) *Download {
 	return instance.find(dlid)
 }
 
-//goland:noinspection GoVetCopyLock
-func (dl Download) MarshalJSON() ([]byte, error) {
+func (dl *Download) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Identifier string
 		Progress   float64
@@ -177,7 +200,13 @@ func (dl Download) MarshalJSON() ([]byte, error) {
 // completed the download will be removed from the cache.
 func (dl *Download) Execute() error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour*12)
+	dl.mu.Lock()
+	alreadyCanceled := dl.canceled
 	dl.cancelFunc = &cancel
+	dl.mu.Unlock()
+	if alreadyCanceled {
+		cancel()
+	}
 	defer dl.Cancel()
 
 	// At this point we have verified the destination is not within the local network, so we can
@@ -185,7 +214,7 @@ func (dl *Download) Execute() error {
 	// directory.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.req.URL.String(), nil)
 	if err != nil {
-		return errors.WrapIf(err, "downloader: failed to create request")
+		return fmt.Errorf("downloader: failed to create request: %w", err)
 	}
 
 	req.Header.Set("User-Agent", "Pterodactyl Panel (https://pterodactyl.io)")
@@ -194,7 +223,7 @@ func (dl *Download) Execute() error {
 		if IsDownloadError(err) {
 			return err
 		}
-		return errors.Wrap(err, ErrDownloadFailed.Error())
+		return fmt.Errorf("%w: %w", ErrDownloadFailed, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -209,11 +238,15 @@ func (dl *Download) Execute() error {
 		if contentDisposition := res.Header.Get("Content-Disposition"); contentDisposition != "" {
 			_, params, err := mime.ParseMediaType(contentDisposition)
 			if err != nil {
-				return errors.WrapIf(err, "downloader: invalid \"Content-Disposition\" header")
+				return fmt.Errorf("downloader: invalid \"Content-Disposition\" header: %w", err)
 			}
 
+			// Only use the name of the file, so that it is saved in the
+			// directory that was asked for.
 			if v, ok := params["filename"]; ok {
-				dl.path = v
+				if name := filepath.Base(filepath.Clean("/" + v)); name != "/" && name != "." {
+					dl.path = name
+				}
 			}
 		}
 	}
@@ -227,13 +260,16 @@ func (dl *Download) Execute() error {
 	}
 
 	p := dl.Path()
-	dl.server.Log().WithField("path", p).Debug("writing remote file to disk")
+	if err := dl.server.Filesystem().IsIgnored(p); err != nil {
+		return err
+	}
+	dl.server.Log().Debug("writing remote file to disk", "path", p)
 
 	// Write the file while tracking the progress, Write will check that the
 	// size of the file won't exceed the disk limit.
 	r := io.TeeReader(res.Body, dl.counter(res.ContentLength))
 	if err := dl.server.Filesystem().Write(p, r, res.ContentLength, 0o644); err != nil {
-		return errors.WrapIf(err, "downloader: failed to write file to server directory")
+		return fmt.Errorf("downloader: failed to write file to server directory: %w", err)
 	}
 	return nil
 }
@@ -241,8 +277,12 @@ func (dl *Download) Execute() error {
 // Cancel cancels a running download and frees up the associated resources. If a file is being
 // written a partial file will remain present on the disk.
 func (dl *Download) Cancel() {
-	if dl.cancelFunc != nil {
-		(*dl.cancelFunc)()
+	dl.mu.Lock()
+	dl.canceled = true
+	cancel := dl.cancelFunc
+	dl.mu.Unlock()
+	if cancel != nil {
+		(*cancel)()
 	}
 	instance.remove(dl.Identifier)
 }
@@ -326,16 +366,12 @@ func (d *Downloader) remove(dlID string) {
 				out = append(out, k)
 			}
 		}
-		d.serverCache[sID] = out
+		if len(out) == 0 {
+			delete(d.serverCache, sID)
+		} else {
+			d.serverCache[sID] = out
+		}
 	}
-}
-
-func mustParseCIDR(ip string) *net.IPNet {
-	_, block, err := net.ParseCIDR(ip)
-	if err != nil {
-		panic(fmt.Errorf("downloader: failed to parse CIDR: %s", err))
-	}
-	return block
 }
 
 func IsDownloadError(err error) bool {

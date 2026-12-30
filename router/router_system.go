@@ -3,10 +3,9 @@ package router
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
-	"strings"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/pterodactyl/wings/router/tokens"
 
@@ -49,7 +48,7 @@ func getSystemInformation(c *gin.Context) {
 // this wings instance.
 func getAllServers(c *gin.Context) {
 	servers := middleware.ExtractManager(c).All()
-	out := make([]server.APIResponse, len(servers), len(servers))
+	out := make([]server.APIResponse, len(servers))
 	for i, v := range servers {
 		out[i] = v.ToAPIResponse()
 	}
@@ -63,6 +62,14 @@ func postCreateServer(c *gin.Context) {
 
 	details := installer.ServerDetails{}
 	if err := c.BindJSON(&details); err != nil {
+		return
+	}
+
+	// A server can only exist once on an instance.
+	if _, ok := manager.Get(details.UUID); ok {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "A server with this identifier already exists on this instance.",
+		})
 		return
 	}
 
@@ -81,33 +88,39 @@ func postCreateServer(c *gin.Context) {
 
 	// Plop that server instance onto the request so that it can be referenced in
 	// requests from here-on out.
-	manager.Add(install.Server())
+	if !manager.AddIfMissing(install.Server()) {
+		install.Server().CleanupForDestroy()
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "A server with this identifier already exists on this instance.",
+		})
+		return
+	}
 
 	// Begin the installation process in the background to not block the request
 	// cycle. If there are any errors they will be logged and communicated back
 	// to the Panel where a reinstall may take place.
 	go func(i *installer.Installer) {
 		if err := i.Server().CreateEnvironment(); err != nil {
-			i.Server().Log().WithField("error", err).Error("failed to create server environment during install process")
+			i.Server().Log().Error("failed to create server environment during install process", "error", err)
 			return
 		}
 
 		if err := i.Server().Install(); err != nil {
-			log.WithFields(log.Fields{"server": i.Server().ID(), "error": err}).Error("failed to run install process for server")
+			slog.Error("failed to run install process for server", "server", i.Server().ID(), "error", err)
 			return
 		}
 
 		if i.StartOnCompletion {
-			log.WithField("server_id", i.Server().ID()).Debug("starting server after successful installation")
+			slog.Debug("starting server after successful installation", "server_id", i.Server().ID())
 			if err := i.Server().HandlePowerAction(server.PowerActionStart, 30); err != nil {
 				if errors.Is(err, context.DeadlineExceeded) {
-					log.WithFields(log.Fields{"server_id": i.Server().ID(), "action": "start"}).Warn("could not acquire a lock while attempting to perform a power action")
+					slog.Warn("could not acquire a lock while attempting to perform a power action", "server_id", i.Server().ID(), "action", "start")
 				} else {
-					log.WithFields(log.Fields{"server_id": i.Server().ID(), "action": "start", "error": err}).Error("encountered error processing a server power action in the background")
+					slog.Error("encountered error processing a server power action in the background", "server_id", i.Server().ID(), "action", "start", "error", err)
 				}
 			}
 		} else {
-			log.WithField("server_id", i.Server().ID()).Debug("skipping automatic start after successful server installation")
+			slog.Debug("skipping automatic start after successful server installation", "server_id", i.Server().ID())
 		}
 	}(install)
 
@@ -129,19 +142,33 @@ func postUpdateConfiguration(c *gin.Context) {
 		return
 	}
 
-	if err := c.BindJSON(&cfg); err != nil {
+	// Values missing from the request keep their current value.
+	update := cfg.PanelConfiguration()
+	if err := c.BindJSON(&update); err != nil {
 		return
 	}
 
-	// Keep the SSL certificates the same since the Panel will send through Lets Encrypt
-	// default locations. However, if we picked a different location manually we don't
-	// want to override that.
-	//
-	// If you pass through manual locations in the API call this logic will be skipped.
-	if strings.HasPrefix(cfg.Api.Ssl.KeyFile, "/etc/letsencrypt/live/") {
-		cfg.Api.Ssl.KeyFile = config.Get().Api.Ssl.KeyFile
-		cfg.Api.Ssl.CertificateFile = config.Get().Api.Ssl.CertificateFile
+	// Keep the SSL certificates the same since the Panel always sends the default Lets
+	// Encrypt locations, which would override any location picked manually.
+	update.Api.Ssl.CertificateFile = cfg.Api.Ssl.CertificateFile
+	update.Api.Ssl.KeyFile = cfg.Api.Ssl.KeyFile
+	cfg.ApplyPanelConfiguration(update)
+
+	// The token that everything authenticates against is a derived value that is
+	// not part of the payload sent by the Panel, so it has to be re-resolved from
+	// the new token values.
+	if err := cfg.ResolveToken(true); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
 	}
+
+	// Refuse to go any further with a token we could never authenticate against.
+	if cfg.Token.ID == "" || cfg.Token.Token == "" {
+		middleware.CaptureAndAbort(c, errors.New("config: refusing to apply an update with an empty authentication token"))
+		return
+	}
+
+	tokenId, token := cfg.Token.ID, cfg.Token.Token
 
 	// Try to write this new configuration to the disk before updating our global
 	// state with it.
@@ -152,6 +179,11 @@ func postUpdateConfiguration(c *gin.Context) {
 	// Since we wrote it to the disk successfully now update the global configuration
 	// state to use this new configuration struct.
 	config.Set(cfg)
+
+	// Requests we make back to the Panel use credentials that were captured when
+	// the client was created at boot, so they have to be rotated explicitly.
+	middleware.ExtractManager(c).Client().SetCredentials(tokenId, token)
+
 	c.JSON(http.StatusOK, postUpdateConfigurationResponse{
 		Applied: true,
 	})
@@ -173,14 +205,14 @@ func postDeauthorizeUser(c *gin.Context) {
 		for _, uuid := range data.Servers {
 			if s, ok := m.Get(uuid); ok {
 				tokens.DenyForServer(s.ID(), data.User)
-				s.Websockets().CancelAll()
+				s.Websockets().CancelUser(data.User)
 				s.Sftp().Cancel(data.User)
 			}
 		}
 	} else {
 		for _, s := range m.All() {
 			tokens.DenyForServer(s.ID(), data.User)
-			s.Websockets().CancelAll()
+			s.Websockets().CancelUser(data.User)
 			s.Sftp().Cancel(data.User)
 		}
 	}

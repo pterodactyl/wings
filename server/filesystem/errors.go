@@ -2,12 +2,9 @@ package filesystem
 
 import (
 	"fmt"
-	"path/filepath"
+	"strings"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-
-	"github.com/pterodactyl/wings/internal/ufs"
+	"errors"
 )
 
 type ErrorCode string
@@ -18,8 +15,17 @@ const (
 	ErrCodeUnknownArchive ErrorCode = "E_UNKNFMT"
 	ErrCodePathResolution ErrorCode = "E_BADPATH"
 	ErrCodeDenylistFile   ErrorCode = "E_DENYLIST"
+	ErrCodeNotRegular     ErrorCode = "E_NOTREG"
 	ErrCodeUnknownError   ErrorCode = "E_UNKNOWN"
 	ErrNotExist           ErrorCode = "E_NOTEXIST"
+)
+
+var (
+	// ErrBadPathResolution is matched when a path resolves outside the server root.
+	ErrBadPathResolution = errors.New("bad path resolution")
+	// ErrNotRegular is matched when a file operation encounters a non-regular file
+	// such as a named pipe, socket, or device.
+	ErrNotRegular = errors.New("not a regular file")
 )
 
 type Error struct {
@@ -39,14 +45,26 @@ type Error struct {
 // newFilesystemError returns a new error instance with a stack trace associated.
 func newFilesystemError(code ErrorCode, err error) error {
 	if err != nil {
-		return errors.WithStackDepth(&Error{code: code, err: err}, 1)
+		return &Error{code: code, err: err}
 	}
-	return errors.WithStackDepth(&Error{code: code}, 1)
+	return &Error{code: code}
 }
 
 // Code returns the ErrorCode for this specific error instance.
 func (e *Error) Code() ErrorCode {
 	return e.code
+}
+
+// Is supports errors.Is matching against sentinel filesystem errors.
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrBadPathResolution:
+		return e.code == ErrCodePathResolution
+	case ErrNotRegular:
+		return e.code == ErrCodeNotRegular
+	default:
+		return false
+	}
 }
 
 // Returns a human-readable error string to identify the Error by.
@@ -70,6 +88,8 @@ func (e *Error) Error() string {
 			r = "<empty>"
 		}
 		return fmt.Sprintf("filesystem: server path [%s] resolves to a location outside the server root: %s", e.path, r)
+	case ErrCodeNotRegular:
+		return fmt.Sprintf("filesystem: cannot perform action: [%s] is not a regular file", e.resolved)
 	case ErrNotExist:
 		return "filesystem: does not exist"
 	case ErrCodeUnknownError:
@@ -83,26 +103,6 @@ func (e *Error) Error() string {
 // there may not be a cause present, in which case nil will be returned.
 func (e *Error) Unwrap() error {
 	return e.err
-}
-
-// Generates an error logger instance with some basic information.
-func (fs *Filesystem) error(err error) *log.Entry {
-	return log.WithField("subsystem", "filesystem").WithField("root", fs.Path()).WithField("error", err)
-}
-
-// Handle errors encountered when walking through directories.
-//
-// If there is a path resolution error just skip the item entirely. Only return this for a
-// directory, otherwise return nil. Returning this error for a file will stop the walking
-// for the remainder of the directory. This is assuming an FileInfo struct was even returned.
-func (fs *Filesystem) handleWalkerError(err error, f ufs.FileInfo) error {
-	if !IsErrorCode(err, ErrCodePathResolution) {
-		return err
-	}
-	if f != nil && f.IsDir() {
-		return filepath.SkipDir
-	}
-	return nil
 }
 
 // IsFilesystemError checks if the given error is one of the Filesystem errors.
@@ -127,7 +127,25 @@ func IsErrorCode(err error, code ErrorCode) bool {
 
 // NewBadPathResolution returns a new BadPathResolution error.
 func NewBadPathResolution(path string, resolved string) error {
-	return errors.WithStackDepth(&Error{code: ErrCodePathResolution, path: path, resolved: resolved}, 1)
+	return &Error{code: ErrCodePathResolution, path: path, resolved: resolved}
+}
+
+// mapRootError translates os.Root containment errors into a Filesystem
+// ErrCodePathResolution error so callers and HTTP middleware can identify them
+// consistently.
+func mapRootError(p string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "path escapes from parent") {
+		return &Error{
+			code:     ErrCodePathResolution,
+			path:     p,
+			resolved: p,
+			err:      err,
+		}
+	}
+	return err
 }
 
 // wrapError wraps the provided error as a Filesystem error and attaches the
@@ -137,5 +155,5 @@ func wrapError(err error, resolved string) error {
 	if err == nil || IsFilesystemError(err) {
 		return err
 	}
-	return errors.WithStackDepth(&Error{code: ErrCodeUnknownError, err: err, resolved: resolved}, 1)
+	return &Error{code: ErrCodeUnknownError, err: err, resolved: resolved}
 }

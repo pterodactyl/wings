@@ -3,12 +3,14 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/docker/docker/api/types/container"
+	"errors"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/environment"
 )
@@ -18,14 +20,14 @@ import (
 func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 	ins, err := e.ContainerInspect(ctx)
 	if err != nil {
-		return 0, errors.Wrap(err, "environment: could not inspect container")
+		return 0, fmt.Errorf("environment: could not inspect container: %w", err)
 	}
-	if !ins.State.Running {
+	if ins.State == nil || !ins.State.Running {
 		return 0, nil
 	}
 	started, err := time.Parse(time.RFC3339, ins.State.StartedAt)
 	if err != nil {
-		return 0, errors.Wrap(err, "environment: failed to parse container start time")
+		return 0, fmt.Errorf("environment: failed to parse container start time: %w", err)
 	}
 	return time.Since(started).Milliseconds(), nil
 }
@@ -40,7 +42,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 	e.log().Info("starting resource polling for container")
 	defer e.log().Debug("stopped resource polling for container")
 
-	stats, err := e.client.ContainerStats(ctx, e.Id, true)
+	stats, err := e.client.ContainerStats(ctx, e.Id, client.ContainerStatsOptions{Stream: true})
 	if err != nil {
 		return err
 	}
@@ -48,7 +50,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 
 	uptime, err := e.Uptime(ctx)
 	if err != nil {
-		e.log().WithField("error", err).Warn("failed to calculate container uptime")
+		e.log().Warn("failed to calculate container uptime", "error", err)
 	}
 
 	dec := json.NewDecoder(stats.Body)
@@ -59,8 +61,8 @@ func (e *Environment) pollResources(ctx context.Context) error {
 		default:
 			var v container.StatsResponse
 			if err := dec.Decode(&v); err != nil {
-				if err != io.EOF && !errors.Is(err, context.Canceled) {
-					e.log().WithField("error", err).Warn("error while processing Docker stats output for container")
+				if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+					e.log().Warn("error while processing Docker stats output for container", "error", err)
 				} else {
 					e.log().Debug("io.EOF encountered during stats decode, stopping polling...")
 				}

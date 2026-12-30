@@ -7,9 +7,13 @@ import (
 	"compress/gzip"
 	"context"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Given an archive named test.{ext}, with the following file structure:
@@ -19,83 +23,177 @@ import (
 //	|────finside.txt
 //	|──outside.txt
 //
-// this test will ensure that it's being decompressed as expected
+// this test ensures that it's being decompressed as expected.
 func TestFilesystem_DecompressFile(t *testing.T) {
-	g := Goblin(t)
 	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
 
-	g.Describe("Decompress", func() {
-		for _, ext := range []string{"zip", "rar", "tar", "tar.gz"} {
-			g.It("can decompress a "+ext, func() {
-				// copy the file to the new FS
-				c, err := os.ReadFile("./testdata/test." + ext)
-				g.Assert(err).IsNil()
-				err = rfs.CreateServerFile("./test."+ext, c)
-				g.Assert(err).IsNil()
+	for _, ext := range []string{"zip", "rar", "tar", "tar.gz"} {
+		t.Run("decompress "+ext, func(t *testing.T) {
+			t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
 
-				// decompress
-				err = fs.DecompressFile(context.Background(), "/", "test."+ext)
-				g.Assert(err).IsNil()
+			c, err := os.ReadFile("./testdata/test." + ext)
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("./test."+ext, c))
 
-				// make sure everything is where it is supposed to be
-				_, err = rfs.StatServerFile("test/outside.txt")
-				g.Assert(err).IsNil()
+			require.NoError(t, fs.DecompressFile(context.Background(), "/", "test."+ext))
 
-				st, err := rfs.StatServerFile("test/inside")
-				g.Assert(err).IsNil()
-				g.Assert(st.IsDir()).IsTrue()
+			_, err = rfs.StatServerFile("test/outside.txt")
+			require.NoError(t, err)
 
-				_, err = rfs.StatServerFile("test/inside/finside.txt")
-				g.Assert(err).IsNil()
-				g.Assert(st.IsDir()).IsTrue()
-			})
-		}
+			st, err := rfs.StatServerFile("test/inside")
+			require.NoError(t, err)
+			assert.True(t, st.IsDir())
 
-		g.AfterEach(func() {
-			_ = fs.TruncateRootDirectory()
+			st, err = rfs.StatServerFile("test/inside/finside.txt")
+			require.NoError(t, err)
+			assert.False(t, st.IsDir())
 		})
-	})
+	}
 }
 
 // Empty directories have no file to create them implicitly, so extraction must
 // create them explicitly or they are dropped.
 func TestFilesystem_DecompressFileEmptyDirectory(t *testing.T) {
-	g := Goblin(t)
 	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
 
-	g.Describe("Decompress", func() {
-		archives := []struct {
-			name  string
-			build func() ([]byte, error)
-		}{
-			{"empty.zip", zipWithEmptyDir},
-			{"empty.tar.gz", tarGzWithEmptyDir},
+	tests := []struct {
+		name  string
+		build func() ([]byte, error)
+	}{
+		{"empty.zip", zipWithEmptyDir},
+		{"empty.tar.gz", tarGzWithEmptyDir},
+	}
+
+	for _, tc := range tests {
+		t.Run("preserves empty directory in "+tc.name, func(t *testing.T) {
+			t.Cleanup(func() { _ = fs.TruncateRootDirectory() })
+
+			content, err := tc.build()
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("./"+tc.name, content))
+
+			require.NoError(t, fs.DecompressFile(context.Background(), "/", tc.name))
+
+			st, err := rfs.StatServerFile("empty")
+			require.NoError(t, err)
+			assert.True(t, st.IsDir())
+
+			_, err = rfs.StatServerFile("outside.txt")
+			require.NoError(t, err)
+		})
+	}
+}
+
+// deepArchive builds a zip or tar.gz archive holding the given number of files,
+// all nested in the same deep directory.
+func deepArchive(format string, entries int, depth int) ([]byte, error) {
+	var buf bytes.Buffer
+	prefix := strings.Repeat("a/", depth)
+	content := []byte("hello")
+	if format == "zip" {
+		zw := zip.NewWriter(&buf)
+		for i := 0; i < entries; i++ {
+			w, err := zw.Create(prefix + "f" + strconv.Itoa(i) + ".txt")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := w.Write(content); err != nil {
+				return nil, err
+			}
 		}
-
-		for _, a := range archives {
-			g.It("preserves an empty directory in a "+a.name, func() {
-				content, err := a.build()
-				g.Assert(err).IsNil()
-				err = rfs.CreateServerFile("./"+a.name, content)
-				g.Assert(err).IsNil()
-
-				err = fs.DecompressFile(context.Background(), "/", a.name)
-				g.Assert(err).IsNil()
-
-				// The empty directory must exist, and the sibling file must still extract.
-				st, err := rfs.StatServerFile("empty")
-				g.Assert(err).IsNil()
-				g.Assert(st.IsDir()).IsTrue()
-
-				_, err = rfs.StatServerFile("outside.txt")
-				g.Assert(err).IsNil()
-			})
+		if err := zw.Close(); err != nil {
+			return nil, err
 		}
+		return buf.Bytes(), nil
+	}
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for i := 0; i < entries; i++ {
+		h := &tar.Header{Name: prefix + "f" + strconv.Itoa(i) + ".txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(content)), Format: tar.FormatPAX}
+		if err := tw.WriteHeader(h); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(content); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
 
-		g.AfterEach(func() {
+// Checking the size of an archive takes time in proportion to the archive, however
+// deeply nested its entries are.
+func TestFilesystem_SpaceAvailableForDecompressionDeepArchive(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	reset := func(t *testing.T) {
+		t.Cleanup(func() {
+			fs.SetDiskLimit(0)
 			_ = fs.TruncateRootDirectory()
 		})
-	})
+	}
+
+	for _, ext := range []string{"zip", "rar", "tar", "tar.gz"} {
+		t.Run("reads files in "+ext, func(t *testing.T) {
+			reset(t)
+			c, err := os.ReadFile("./testdata/test." + ext)
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("./test."+ext, c))
+
+			fs.SetDiskLimit(1024 * 1024 * 1024)
+			require.NoError(t, fs.SpaceAvailableForDecompression(context.Background(), "/", "test."+ext))
+		})
+	}
+
+	for _, format := range []string{"zip", "tar.gz"} {
+		t.Run("rejects "+format+" exceeding available space", func(t *testing.T) {
+			reset(t)
+			b, err := deepArchive(format, 10, 1)
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("full."+format, b))
+
+			usage, err := fs.DiskUsage(false)
+			require.NoError(t, err)
+			fs.SetDiskLimit(usage + 49)
+			err = fs.SpaceAvailableForDecompression(context.Background(), "/", "full."+format)
+			assert.True(t, IsErrorCode(err, ErrCodeDiskSpace))
+
+			fs.SetDiskLimit(usage + 50)
+			require.NoError(t, fs.SpaceAvailableForDecompression(context.Background(), "/", "full."+format))
+		})
+
+		t.Run("checks deeply nested entries in "+format+" in linear time", func(t *testing.T) {
+			reset(t)
+			fs.SetDiskLimit(1024 * 1024 * 1024)
+
+			b, err := deepArchive(format, 400, 2000)
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("deep."+format, b))
+
+			start := time.Now()
+			require.NoError(t, fs.SpaceAvailableForDecompression(context.Background(), "/", "deep."+format))
+			assert.LessOrEqual(t, time.Since(start), time.Second, "checking deeply nested archive took too long")
+		})
+
+		t.Run("rejects entries in "+format+" with names that are too long", func(t *testing.T) {
+			reset(t)
+			fs.SetDiskLimit(1024 * 1024 * 1024)
+
+			b, err := deepArchive(format, 1, 4000)
+			require.NoError(t, err)
+			require.NoError(t, rfs.CreateServerFile("long."+format, b))
+
+			require.Error(t, fs.SpaceAvailableForDecompression(context.Background(), "/", "long."+format))
+		})
+	}
 }
 
 // zipWithEmptyDir builds a zip holding one file and an empty directory ("empty/").
@@ -148,4 +246,20 @@ func tarGzWithEmptyDir() ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func TestFilesystem_DecompressRejectsLzip(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+
+	data := make([]byte, 4<<20)
+	copy(data, "LZIP\x01\x16")
+	require.NoError(t, rfs.CreateServerFile("./big.lz", data))
+
+	err := fs.DecompressFile(context.Background(), "/", "big.lz")
+	assert.True(t, IsErrorCode(err, ErrCodeUnknownArchive))
+
+	fs.SetDiskLimit(1 << 30)
+	err = fs.SpaceAvailableForDecompression(context.Background(), "/", "big.lz")
+	assert.True(t, IsErrorCode(err, ErrCodeUnknownArchive))
 }

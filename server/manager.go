@@ -5,15 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-	"github.com/gammazero/workerpool"
+	"errors"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
@@ -92,6 +92,20 @@ func (m *Manager) Add(s *Server) {
 	m.mu.Unlock()
 }
 
+// AddIfMissing adds an item to the collection store unless a server with the
+// same ID is already present, returning false if it was not added.
+func (m *Manager) AddIfMissing(s *Server) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, v := range m.servers {
+		if v.ID() == s.ID() {
+			return false
+		}
+	}
+	m.servers = append(m.servers, s)
+	return true
+}
+
 // Get returns a single server instance and a boolean value indicating if it was
 // found in the global collection or not.
 func (m *Manager) Get(uuid string) (*Server, bool) {
@@ -152,24 +166,24 @@ func (m *Manager) PersistStates() error {
 	}
 	data, err := json.Marshal(states)
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
-	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o644); err != nil {
-		return errors.WithStack(err)
+	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o600); err != nil {
+		return err
 	}
 	return nil
 }
 
 // ReadStates returns the state of the servers.
 func (m *Manager) ReadStates() (map[string]string, error) {
-	f, err := os.OpenFile(config.Get().System.GetStatesPath(), os.O_RDONLY|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(config.Get().System.GetStatesPath(), os.O_RDONLY|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	defer f.Close()
 	var states map[string]string
 	if err := json.NewDecoder(f).Decode(&states); err != nil && err != io.EOF {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	out := make(map[string]string, 0)
 	// Only return states for servers that we're currently tracking in the system.
@@ -181,10 +195,10 @@ func (m *Manager) ReadStates() (map[string]string, error) {
 	return out, nil
 }
 
-// InitServer initializes a server using a data byte array. This will be
-// marshaled into the given struct using a YAML marshaler. This will also
-// configure the given environment for a server.
-func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, error) {
+// InitServer initializes the server with the given uuid using a data byte
+// array. This will be marshaled into the given struct using a YAML marshaler.
+// This will also configure the given environment for a server.
+func (m *Manager) InitServer(uuid string, data remote.ServerConfigurationResponse) (*Server, error) {
 	s, err := New(m.client)
 	if err != nil {
 		return nil, err
@@ -193,12 +207,16 @@ func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, 
 	// Setup the base server configuration data which will be used for all of the
 	// remaining functionality in this call.
 	if err := s.SyncWithConfiguration(data); err != nil {
-		return nil, errors.WithStackIf(err)
+		return nil, err
+	}
+	if s.ID() != uuid {
+		return nil, errors.New("server: configuration returned by the Panel is for a different server")
 	}
 
-	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), s.Config().Egg.FileDenylist)
+	scfg := s.cfg.snapshot()
+	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), scfg.Egg.FileDenylist)
 	if err != nil {
-		return nil, errors.WithStackIf(err)
+		return nil, err
 	}
 
 	// Right now we only support a Docker based environment, so I'm going to hard code
@@ -206,14 +224,14 @@ func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, 
 	// some modifications here, obviously.
 	settings := environment.Settings{
 		Mounts:      s.Mounts(),
-		Allocations: s.cfg.Allocations,
-		Limits:      s.cfg.Build,
-		Labels:      s.cfg.Labels,
+		Allocations: scfg.Allocations,
+		Limits:      scfg.Build,
+		Labels:      scfg.Labels,
 	}
 
 	envCfg := environment.NewConfiguration(settings, s.GetEnvironmentVariables())
 	meta := docker.Metadata{
-		Image: s.Config().Container.Image,
+		Image: scfg.Container.Image,
 	}
 
 	if env, err := docker.New(s.ID(), &meta, envCfg); err != nil {
@@ -234,49 +252,54 @@ func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, 
 // initializeFromRemoteSource iterates over a given directory and loads all
 // the servers listed before returning them to the calling function.
 func (m *Manager) init(ctx context.Context) error {
-	log.Info("fetching list of servers from API")
+	slog.Info("fetching list of servers from API")
 	servers, err := m.client.GetServers(ctx, config.Get().RemoteQuery.BootServersPerPage)
 	if err != nil {
 		if !remote.IsRequestError(err) {
-			return errors.WithStackIf(err)
+			return err
 		}
-		return errors.WrapIf(err, "manager: failed to retrieve server configurations")
+		return fmt.Errorf("manager: failed to retrieve server configurations: %w", err)
 	}
 
 	start := time.Now()
-	log.WithField("total_configs", len(servers)).Info("processing servers returned by the API")
+	slog.Info("processing servers returned by the API", "total_configs", len(servers))
 
-	pool := workerpool.New(runtime.NumCPU())
-	log.Debugf("using %d workerpools to instantiate server instances", runtime.NumCPU())
+	var g errgroup.Group
+	g.SetLimit(runtime.NumCPU())
+	slog.Debug(fmt.Sprintf("using %d concurrent workers to instantiate server instances", runtime.NumCPU()))
 	for _, data := range servers {
 		data := data
-		pool.Submit(func() {
+		g.Go(func() error {
 			// Parse the json.RawMessage into an expected struct value. We do this here so that a single broken
 			// server does not cause the entire boot process to hang, and allows us to show more useful error
 			// messaging in the output.
 			d := remote.ServerConfigurationResponse{
 				Settings: data.Settings,
 			}
-			log.WithField("server", data.Uuid).Info("creating new server object from API response")
+			slog.Info("creating new server object from API response", "server", data.Uuid)
 			if err := json.Unmarshal(data.ProcessConfiguration, &d.ProcessConfiguration); err != nil {
-				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to parse server configuration from API response, skipping...")
-				return
+				slog.Error("failed to parse server configuration from API response, skipping...", "server", data.Uuid, "error", err)
+				return nil
 			}
-			s, err := m.InitServer(d)
+			s, err := m.InitServer(data.Uuid, d)
 			if err != nil {
-				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to load server, skipping...")
-				return
+				slog.Error("failed to load server, skipping...", "server", data.Uuid, "error", err)
+				return nil
 			}
-			m.Add(s)
+			if !m.AddIfMissing(s) {
+				s.CleanupForDestroy()
+				slog.Error("server was returned by the API more than once, skipping...", "server", data.Uuid)
+			}
+			return nil
 		})
 	}
 
 	// Wait until we've processed all the configuration files in the directory
 	// before continuing.
-	pool.StopWait()
+	_ = g.Wait()
 
-	diff := time.Now().Sub(start)
-	log.WithField("duration", fmt.Sprintf("%s", diff)).Info("finished processing server configurations")
+	diff := time.Since(start)
+	slog.Info("finished processing server configurations", "duration", diff.String())
 
 	return nil
 }

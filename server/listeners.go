@@ -1,42 +1,32 @@
 package server
 
 import (
-	"bytes"
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/apex/log"
 
 	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 
 	"github.com/pterodactyl/wings/environment"
-	"github.com/pterodactyl/wings/remote"
 )
 
-var dockerEvents = []string{
-	environment.DockerImagePullStatus,
-	environment.DockerImagePullStarted,
-	environment.DockerImagePullCompleted,
-}
-
 type diskSpaceLimiter struct {
-	o      sync.Once
-	mu     sync.Mutex
+	o      atomic.Pointer[sync.Once]
 	server *Server
 }
 
 func newDiskLimiter(s *Server) *diskSpaceLimiter {
-	return &diskSpaceLimiter{server: s}
+	dsl := &diskSpaceLimiter{server: s}
+	dsl.o.Store(&sync.Once{})
+	return dsl
 }
 
 // Reset the disk space limiter status.
 func (dsl *diskSpaceLimiter) Reset() {
-	dsl.mu.Lock()
-	dsl.o = sync.Once{}
-	dsl.mu.Unlock()
+	dsl.o.Store(&sync.Once{})
 }
 
 // Trigger the disk space limiter which will attempt to stop a running server instance within
@@ -45,10 +35,19 @@ func (dsl *diskSpaceLimiter) Reset() {
 // This function is only executed one time, so whenever a server is marked as booting the limiter
 // should be reset, so it can properly be triggered as needed.
 func (dsl *diskSpaceLimiter) Trigger() {
-	dsl.o.Do(func() {
+	once := dsl.o.Load()
+	if once == nil {
+		fresh := &sync.Once{}
+		if dsl.o.CompareAndSwap(nil, fresh) {
+			once = fresh
+		} else {
+			once = dsl.o.Load()
+		}
+	}
+	once.Do(func() {
 		dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
 		if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
-			dsl.server.Log().WithField("error", err).Error("failed to stop server after exceeding space limit!")
+			dsl.server.Log().Error("failed to stop server after exceeding space limit!", "error", err)
 		}
 	})
 }
@@ -59,10 +58,10 @@ func (dsl *diskSpaceLimiter) Trigger() {
 // output lines to determine if the server is started yet, and if the output is
 // not being throttled, will send the data over to the websocket.
 func (s *Server) processConsoleOutputEvent(v []byte) {
-	// Always process the console output, but do this in a seperate thread since we
-	// don't really care about side-effects from this call, and don't want it to block
-	// the console sending logic.
-	go s.onConsoleOutput(v)
+	// Always check the console output, including lines that are throttled, so that
+	// the line marking the server as started is not missed. Lines are checked in
+	// the order they are read.
+	s.onConsoleOutput(v)
 
 	// If the console is being throttled, do nothing else with it, we don't want
 	// to waste time. This code previously terminated server instances after violating
@@ -71,7 +70,7 @@ func (s *Server) processConsoleOutputEvent(v []byte) {
 	//
 	// In the interest of building highly efficient software, that code has been removed
 	// here, and we'll rely on the host to detect bad actors through their own means.
-	if !s.Throttler().Allow() {
+	if !s.Throttler().AllowBytes(len(v)) {
 		return
 	}
 
@@ -86,13 +85,18 @@ func (s *Server) StartEventListeners() {
 	limit := newDiskLimiter(s)
 
 	s.Log().Debug("registering event listeners: console, state, resources...")
-	s.Environment.Events().On(c)
+	envEvents := s.Environment.Events()
+	envEvents.On(c)
 	s.Environment.SetLogCallback(s.processConsoleOutputEvent)
 
 	go func() {
+		defer envEvents.Off(c)
 		for {
 			select {
-			case v := <-c:
+			case v, ok := <-c:
+				if !ok {
+					return
+				}
 				go func(v []byte, limit *diskSpaceLimiter) {
 					var e events.Event
 					if err := events.DecodeTo(v, &e); err != nil {
@@ -106,7 +110,7 @@ func (s *Server) StartEventListeners() {
 								Data  environment.Stats
 							}
 							if err := events.DecodeTo(v, &stats); err != nil {
-								s.Log().WithField("error", err).Warn("failed to decode server resource event")
+								s.Log().Warn("failed to decode server resource event", "error", err)
 								return
 							}
 							s.resources.UpdateStats(stats.Data)
@@ -152,6 +156,9 @@ func (s *Server) onConsoleOutput(data []byte) {
 	}
 
 	processConfiguration := s.ProcessConfiguration()
+	if processConfiguration == nil {
+		return
+	}
 
 	// Make a copy of the data provided since it is by reference, otherwise you'll
 	// potentially introduce a race condition by modifying the value.
@@ -167,31 +174,28 @@ func (s *Server) onConsoleOutput(data []byte) {
 
 		// Iterate over all the done lines.
 		for _, l := range processConfiguration.Startup.Done {
-			if !l.Matches(v) {
+			if l == nil || !l.Matches(v) {
 				continue
 			}
 
-			s.Log().WithFields(log.Fields{
-				"match":   l.String(),
-				"against": strconv.QuoteToASCII(string(v)),
-			}).Debug("detected server in running state based on console line output")
+			s.Log().Debug("detected server in running state based on console line output",
+				"match", l.String(),
+				"against", strconv.QuoteToASCII(string(v)),
+			)
 
 			// If the specific line of output is one that would mark the server as started,
-			// set the server to that state. Only do this if the server is not currently stopped
-			// or stopping.
-			s.Environment.SetState(environment.ProcessRunningState)
+			// set the server to that state. Only do this if the server is still starting
+			// so a concurrent stop is not overwritten.
+			if cas, ok := s.Environment.(interface{ SetStateIf(string, string) bool }); ok {
+				cas.SetStateIf(environment.ProcessStartingState, environment.ProcessRunningState)
+			} else if s.Environment.State() == environment.ProcessStartingState {
+				s.Environment.SetState(environment.ProcessRunningState)
+			}
 			break
 		}
 	}
 
-	// If the command sent to the server is one that should stop the server we will need to
-	// set the server to be in a stopping state, otherwise crash detection will kick in and
-	// cause the server to unexpectedly restart on the user.
-	if s.IsRunning() {
-		stop := processConfiguration.Stop
-
-		if stop.Type == remote.ProcessStopCommand && bytes.Equal(v, []byte(stop.Value)) {
-			s.Environment.SetState(environment.ProcessOfflineState)
-		}
-	}
+	// Output from the server process is not used to mark it as stopping or stopped.
+	// The environment marks the server as stopping when the stop command is sent to
+	// it.
 }

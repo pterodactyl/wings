@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -14,13 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AlecAivazis/survey/v2"
-	"github.com/AlecAivazis/survey/v2/terminal"
-	"github.com/apex/log"
-	"github.com/docker/docker/api/types"
-	dockersystem "github.com/docker/docker/api/types/system"
-	"github.com/docker/docker/pkg/parsers/kernel"
-	"github.com/docker/docker/pkg/parsers/operatingsystem"
+	dockersystem "github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 
 	"github.com/pterodactyl/wings/config"
@@ -33,6 +29,9 @@ const (
 	DefaultHastebinUrl = "https://ptero.co"
 	DefaultLogLines    = 200
 )
+
+// hastebinTimeout is how long uploading the report may take.
+var hastebinTimeout = 30 * time.Second
 
 var diagnosticsArgs struct {
 	IncludeEndpoints   bool
@@ -48,7 +47,7 @@ func newDiagnosticsCommand() *cobra.Command {
 		Short: "Collect and report information about this Wings instance to assist in debugging.",
 		PreRun: func(cmd *cobra.Command, args []string) {
 			initConfig()
-			log.SetHandler(cli.Default)
+			slog.SetDefault(slog.New(cli.Default))
 		},
 		Run: diagnosticsCmdRun,
 	}
@@ -67,26 +66,22 @@ func newDiagnosticsCommand() *cobra.Command {
 // - running docker containers
 // - logs
 func diagnosticsCmdRun(*cobra.Command, []string) {
-	questions := []*survey.Question{
-		{
-			Name:   "IncludeEndpoints",
-			Prompt: &survey.Confirm{Message: "Do you want to include endpoints (i.e. the FQDN/IP of your panel)?", Default: false},
-		},
-		{
-			Name:   "IncludeLogs",
-			Prompt: &survey.Confirm{Message: "Do you want to include the latest logs?", Default: true},
-		},
-		{
-			Name: "ReviewBeforeUpload",
-			Prompt: &survey.Confirm{
-				Message: "Do you want to review the collected data before uploading to " + diagnosticsArgs.HastebinURL + "?",
-				Help:    "The data, especially the logs, might contain sensitive information, so you should review it. You will be asked again if you want to upload.",
-				Default: true,
-			},
-		},
+	reader := newPromptReader()
+	var err error
+	if diagnosticsArgs.IncludeEndpoints, err = promptConfirm(reader, "Do you want to include endpoints (i.e. the FQDN/IP of your panel)?", false); err != nil {
+		if errors.Is(err, errPromptAborted) {
+			return
+		}
+		panic(err)
 	}
-	if err := survey.Ask(questions, &diagnosticsArgs); err != nil {
-		if err == terminal.InterruptErr {
+	if diagnosticsArgs.IncludeLogs, err = promptConfirm(reader, "Do you want to include the latest logs?", true); err != nil {
+		if errors.Is(err, errPromptAborted) {
+			return
+		}
+		panic(err)
+	}
+	if diagnosticsArgs.ReviewBeforeUpload, err = promptConfirm(reader, "Do you want to review the collected data before uploading to "+diagnosticsArgs.HastebinURL+"?", true); err != nil {
+		if errors.Is(err, errPromptAborted) {
 			return
 		}
 		panic(err)
@@ -101,36 +96,15 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 	if dockerErr == nil {
 		fmt.Fprintln(output, "              Docker:", dockerVersion.Version)
 	}
-	if v, err := kernel.GetKernelVersion(); err == nil {
+	if v, err := system.KernelVersion(); err == nil {
 		fmt.Fprintln(output, "              Kernel:", v)
 	}
-	if os, err := operatingsystem.GetOperatingSystem(); err == nil {
-		fmt.Fprintln(output, "                  OS:", os)
+	if osName, err := system.OperatingSystem(); err == nil {
+		fmt.Fprintln(output, "                  OS:", osName)
 	}
 
 	printHeader(output, "Wings Configuration")
-	if err := config.FromFile(config.DefaultLocation); err != nil {
-	}
-	cfg := config.Get()
-	fmt.Fprintln(output, "      Panel Location:", redact(cfg.PanelLocation))
-	fmt.Fprintln(output, "")
-	fmt.Fprintln(output, "  Internal Webserver:", redact(cfg.Api.Host), ":", cfg.Api.Port)
-	fmt.Fprintln(output, "         SSL Enabled:", cfg.Api.Ssl.Enabled)
-	fmt.Fprintln(output, "     SSL Certificate:", redact(cfg.Api.Ssl.CertificateFile))
-	fmt.Fprintln(output, "             SSL Key:", redact(cfg.Api.Ssl.KeyFile))
-	fmt.Fprintln(output, "")
-	fmt.Fprintln(output, "         SFTP Server:", redact(cfg.System.Sftp.Address), ":", cfg.System.Sftp.Port)
-	fmt.Fprintln(output, "      SFTP Read-Only:", cfg.System.Sftp.ReadOnly)
-	fmt.Fprintln(output, "")
-	fmt.Fprintln(output, "      Root Directory:", cfg.System.RootDirectory)
-	fmt.Fprintln(output, "      Logs Directory:", cfg.System.LogDirectory)
-	fmt.Fprintln(output, "      Data Directory:", cfg.System.Data)
-	fmt.Fprintln(output, "   Archive Directory:", cfg.System.ArchiveDirectory)
-	fmt.Fprintln(output, "    Backup Directory:", cfg.System.BackupDirectory)
-	fmt.Fprintln(output, "")
-	fmt.Fprintln(output, "            Username:", cfg.System.Username)
-	fmt.Fprintln(output, "         Server Time:", time.Now().Format(time.RFC1123Z))
-	fmt.Fprintln(output, "          Debug Mode:", cfg.Debug)
+	cfg := writeConfiguration(output)
 
 	printHeader(output, "Docker: Info")
 	if dockerErr == nil {
@@ -171,7 +145,7 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 		if cfg != nil {
 			p = path.Join(cfg.System.LogDirectory, "wings.log")
 		}
-		if c, err := exec.Command("tail", "-n", strconv.Itoa(diagnosticsArgs.LogLines), p).Output(); err != nil {
+		if c, err := exec.Command("tail", "-n", strconv.Itoa(diagnosticsArgs.LogLines), p).Output(); err != nil { //nolint:gosec // fixed binary, no shell; path comes from the operator's config
 			fmt.Fprintln(output, "No logs found or an error occurred.")
 		} else {
 			fmt.Fprintf(output, "%s\n", string(c))
@@ -180,25 +154,27 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 		fmt.Fprintln(output, "Logs redacted.")
 	}
 
-	if !diagnosticsArgs.IncludeEndpoints {
+	if !diagnosticsArgs.IncludeEndpoints && cfg != nil {
 		s := output.String()
 		output.Reset()
-		s = strings.ReplaceAll(s, cfg.PanelLocation, "{redacted}")
-		s = strings.ReplaceAll(s, cfg.Api.Host, "{redacted}")
-		s = strings.ReplaceAll(s, cfg.Api.Ssl.CertificateFile, "{redacted}")
-		s = strings.ReplaceAll(s, cfg.Api.Ssl.KeyFile, "{redacted}")
-		s = strings.ReplaceAll(s, cfg.System.Sftp.Address, "{redacted}")
+		for _, v := range []string{cfg.PanelLocation, cfg.Api.Host, cfg.Api.Ssl.CertificateFile, cfg.Api.Ssl.KeyFile, cfg.System.Sftp.Address} {
+			// Replacing an empty string would insert the placeholder between every character.
+			if v != "" {
+				s = strings.ReplaceAll(s, v, "{redacted}")
+			}
+		}
 		output.WriteString(s)
 	}
 
-	fmt.Println("\n---------------  generated report  ---------------")
-	fmt.Println(output.String())
-	fmt.Print("---------------   end of report    ---------------\n\n")
-
-	upload := !diagnosticsArgs.ReviewBeforeUpload
-	if !upload {
-		survey.AskOne(&survey.Confirm{Message: "Upload to " + diagnosticsArgs.HastebinURL + "?", Default: false}, &upload)
+	if diagnosticsArgs.ReviewBeforeUpload {
+		fmt.Println("\n---------------  generated report  ---------------")
+		fmt.Println(output.String())
+		fmt.Print("---------------   end of report    ---------------\n\n")
 	}
+
+	// Always ask before uploading, since the report can contain sensitive
+	// information. A failed or interrupted prompt leaves upload false.
+	upload, _ := promptConfirm(reader, "Upload to "+diagnosticsArgs.HastebinURL+"?", false)
 	if upload {
 		u, err := uploadToHastebin(diagnosticsArgs.HastebinURL, output.String())
 		if err == nil {
@@ -207,20 +183,51 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 	}
 }
 
-func getDockerInfo() (types.Version, dockersystem.Info, error) {
-	client, err := environment.Docker()
-	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+// writeConfiguration writes the relevant parts of the configuration file Wings
+// was started with, and returns it if it could be read.
+func writeConfiguration(w io.Writer) *config.Configuration {
+	var cfg *config.Configuration
+	if err := config.FromFile(configPath); err != nil {
+		fmt.Fprintln(w, "Failed to load configuration:", err)
+	} else {
+		cfg = config.Get()
+		fmt.Fprintln(w, "      Panel Location:", redact(cfg.PanelLocation))
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "  Internal Webserver:", redact(cfg.Api.Host), ":", cfg.Api.Port)
+		fmt.Fprintln(w, "         SSL Enabled:", cfg.Api.Ssl.Enabled)
+		fmt.Fprintln(w, "     SSL Certificate:", redact(cfg.Api.Ssl.CertificateFile))
+		fmt.Fprintln(w, "             SSL Key:", redact(cfg.Api.Ssl.KeyFile))
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "         SFTP Server:", redact(cfg.System.Sftp.Address), ":", cfg.System.Sftp.Port)
+		fmt.Fprintln(w, "      SFTP Read-Only:", cfg.System.Sftp.ReadOnly)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "      Root Directory:", cfg.System.RootDirectory)
+		fmt.Fprintln(w, "      Logs Directory:", cfg.System.LogDirectory)
+		fmt.Fprintln(w, "      Data Directory:", cfg.System.Data)
+		fmt.Fprintln(w, "   Archive Directory:", cfg.System.ArchiveDirectory)
+		fmt.Fprintln(w, "    Backup Directory:", cfg.System.BackupDirectory)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "            Username:", cfg.System.Username)
+		fmt.Fprintln(w, "         Server Time:", time.Now().Format(time.RFC1123Z))
+		fmt.Fprintln(w, "          Debug Mode:", cfg.Debug)
 	}
-	dockerVersion, err := client.ServerVersion(context.Background())
+	return cfg
+}
+
+func getDockerInfo() (client.ServerVersionResult, dockersystem.Info, error) {
+	cli, err := environment.Docker()
 	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
-	dockerInfo, err := client.Info(context.Background())
+	dockerVersion, err := cli.ServerVersion(context.Background(), client.ServerVersionOptions{})
 	if err != nil {
-		return types.Version{}, dockersystem.Info{}, err
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
 	}
-	return dockerVersion, dockerInfo, nil
+	dockerInfo, err := cli.Info(context.Background(), client.InfoOptions{})
+	if err != nil {
+		return client.ServerVersionResult{}, dockersystem.Info{}, err
+	}
+	return dockerVersion, dockerInfo.Info, nil
 }
 
 func uploadToHastebin(hbUrl, content string) (string, error) {
@@ -230,18 +237,27 @@ func uploadToHastebin(hbUrl, content string) (string, error) {
 		return "", err
 	}
 	u.Path = path.Join(u.Path, "documents")
-	res, err := http.Post(u.String(), "text/plain", r)
-	if err != nil || res.StatusCode < 200 || res.StatusCode >= 300 {
+	client := &http.Client{Timeout: hastebinTimeout}
+	res, err := client.Post(u.String(), "text/plain", r)
+	if err != nil {
 		fmt.Println("Failed to upload report to ", u.String(), err)
 		return "", err
 	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		fmt.Println("Failed to upload report to ", u.String(), res.Status)
+		return "", errors.New("unexpected response status: " + res.Status)
+	}
 	pres := make(map[string]interface{})
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		fmt.Println("Failed to parse response.", err)
 		return "", err
 	}
-	json.Unmarshal(body, &pres)
+	if err := json.Unmarshal(body, &pres); err != nil {
+		fmt.Println("Failed to parse response.", err)
+		return "", err
+	}
 	if key, ok := pres["key"].(string); ok {
 		u, _ := url.Parse(hbUrl)
 		u.Path = path.Join(u.Path, key)

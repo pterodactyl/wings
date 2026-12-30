@@ -3,23 +3,25 @@ package server
 import (
 	"bufio"
 	"context"
-	"html/template"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/client"
+	"errors"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
+	"github.com/pterodactyl/wings/environment/docker"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/system"
 )
@@ -36,7 +38,7 @@ func (s *Server) Install() error {
 
 func (s *Server) install(reinstall bool) error {
 	var err error
-	if !s.Config().SkipEggScripts {
+	if !s.cfg.snapshot().SkipEggScripts {
 		// Send the start event so the Panel can automatically update. We don't
 		// send this unless the process is actually going to run, otherwise all
 		// sorts of weird rapid UI behavior happens since there isn't an actual
@@ -48,16 +50,16 @@ func (s *Server) install(reinstall bool) error {
 		s.Log().Info("server configured to skip running installation scripts for this egg, not executing process")
 	}
 
-	s.Log().WithField("was_successful", err == nil).Debug("notifying panel of server install state")
+	s.Log().Debug("notifying panel of server install state", "was_successful", err == nil)
 	if serr := s.SyncInstallState(err == nil, reinstall); serr != nil {
-		l := s.Log().WithField("was_successful", err == nil)
+		l := s.Log().With("was_successful", err == nil)
 
 		// If the request was successful but there was an error with this request,
 		// attach the error to this log entry. Otherwise, ignore it in this log
 		// since whatever is calling this function should handle the error and
 		// will end up logging the same one.
 		if err == nil {
-			l.WithField("error", err)
+			l = l.With("error", serr)
 		}
 
 		l.Warn("failed to notify panel of server install state")
@@ -71,23 +73,32 @@ func (s *Server) install(reinstall bool) error {
 	// the panel once the installation is completed.
 	s.Events().Publish(InstallCompletedEvent, "")
 
-	return errors.WithStackIf(err)
+	return err
 }
 
 // Reinstall reinstalls a server's software by utilizing the installation script
 // for the server egg. This does not touch any existing files for the server,
 // other than what the script modifies.
 func (s *Server) Reinstall() error {
+	if s.IsInProtectedState() {
+		if s.IsRestoring() {
+			return ErrServerIsRestoring
+		} else if s.IsTransferring() {
+			return ErrServerIsTransferring
+		}
+		return ErrServerIsInstalling
+	}
+
 	if s.Environment.State() != environment.ProcessOfflineState {
 		s.Log().Debug("waiting for server instance to enter a stopped state")
 		if err := s.Environment.WaitForStop(s.Context(), time.Second*10, true); err != nil {
-			return errors.WrapIf(err, "install: failed to stop running environment")
+			return fmt.Errorf("install: failed to stop running environment: %w", err)
 		}
 	}
 
 	s.Log().Info("syncing server state with remote source before executing re-installation process")
 	if err := s.Sync(); err != nil {
-		return errors.WrapIf(err, "install: failed to sync server state with Panel")
+		return fmt.Errorf("install: failed to sync server state with Panel: %w", err)
 	}
 
 	return s.install(true)
@@ -144,10 +155,26 @@ func (s *Server) IsInstalling() bool {
 }
 
 func (s *Server) SetInstalling(state bool) {
+	s.stateMu.Lock()
 	s.installing.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
+}
+
+// StartInstalling marks the server as installing, returning false if an
+// installation, restore, or transfer is already in progress.
+func (s *Server) StartInstalling() bool {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.transferring.Load() || s.restoring.Load() {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.installing.Store(true)
+	s.stateMu.Unlock()
+	s.Sftp().CancelAll()
+	return true
 }
 
 func (s *Server) IsTransferring() bool {
@@ -155,10 +182,26 @@ func (s *Server) IsTransferring() bool {
 }
 
 func (s *Server) SetTransferring(state bool) {
+	s.stateMu.Lock()
 	s.transferring.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
+}
+
+// StartTransferring marks the server as being transferred, returning false if
+// it already is, or if it is being installed or restored.
+func (s *Server) StartTransferring() bool {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.restoring.Load() || s.transferring.Load() {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.transferring.Store(true)
+	s.stateMu.Unlock()
+	s.Sftp().CancelAll()
+	return true
 }
 
 func (s *Server) IsRestoring() bool {
@@ -166,10 +209,26 @@ func (s *Server) IsRestoring() bool {
 }
 
 func (s *Server) SetRestoring(state bool) {
+	s.stateMu.Lock()
 	s.restoring.Store(state)
+	s.stateMu.Unlock()
 	if state {
 		s.Sftp().CancelAll()
 	}
+}
+
+// StartRestoring marks the server as restoring, returning false if a restore,
+// installation, or transfer is already in progress.
+func (s *Server) StartRestoring() bool {
+	s.stateMu.Lock()
+	if s.installing.Load() || s.transferring.Load() || s.restoring.Load() {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.restoring.Store(true)
+	s.stateMu.Unlock()
+	s.Sftp().CancelAll()
+	return true
 }
 
 func (s *Server) IsInProtectedState() bool {
@@ -178,11 +237,16 @@ func (s *Server) IsInProtectedState() bool {
 
 // RemoveContainer removes the installation container for the server.
 func (ip *InstallationProcess) RemoveContainer() error {
-	err := ip.client.ContainerRemove(ip.Server.Context(), ip.Server.ID()+"_installer", container.RemoveOptions{
+	// Use a dedicated timeout context so removal still completes when the
+	// server context has already been canceled (e.g. during server deletion).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := ip.client.ContainerRemove(ctx, ip.Server.ID()+"_installer", client.ContainerRemoveOptions{
 		RemoveVolumes: true,
 		Force:         true,
 	})
-	if err != nil && !client.IsErrNotFound(err) {
+	if err != nil && !cerrdefs.IsNotFound(err) {
 		return err
 	}
 	return nil
@@ -194,17 +258,16 @@ func (ip *InstallationProcess) RemoveContainer() error {
 // are stored in an installation log in the server's configuration directory.
 func (ip *InstallationProcess) Run() error {
 	ip.Server.Log().Debug("acquiring installation process lock")
-	if !ip.Server.installing.SwapIf(true) {
+	if !ip.Server.StartInstalling() {
 		return errors.New("install: cannot obtain installation lock")
 	}
-	ip.Server.Sftp().CancelAll()
 
 	// We now have an exclusive lock on this installation process. Ensure that whenever this
 	// process is finished that the semaphore is released so that other processes and be executed
 	// without encountering a wait timeout.
 	defer func() {
 		ip.Server.Log().Debug("releasing installation process lock")
-		ip.Server.installing.Store(false)
+		ip.Server.SetInstalling(false)
 	}()
 
 	if err := ip.BeforeExecute(); err != nil {
@@ -220,7 +283,7 @@ func (ip *InstallationProcess) Run() error {
 	// If this step fails, log a warning but don't exit out of the process. This is completely
 	// internal to the daemon's functionality, and does not affect the status of the server itself.
 	if err := ip.AfterExecute(cID); err != nil {
-		ip.Server.Log().WithField("error", err).Warn("failed to complete after-execute step of installation process")
+		ip.Server.Log().Warn("failed to complete after-execute step of installation process", "error", err)
 	}
 
 	return nil
@@ -237,32 +300,32 @@ func (ip *InstallationProcess) writeScriptToDisk() error {
 	// Make sure the temp directory root exists before trying to make a directory within it. The
 	// os.TempDir call expects this base to exist, it won't create it for you.
 	if err := os.MkdirAll(ip.tempDir(), 0o700); err != nil {
-		return errors.WithMessage(err, "could not create temporary directory for install process")
+		return fmt.Errorf("could not create temporary directory for install process: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(ip.tempDir(), "install.sh"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(filepath.Join(ip.tempDir(), "install.sh"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644) //nolint:gosec // read by the install container, which may not run as root
 	if err != nil {
-		return errors.WithMessage(err, "failed to write server installation script to disk before mount")
+		return fmt.Errorf("failed to write server installation script to disk before mount: %w", err)
 	}
-	defer f.Close()
 	if _, err := io.Copy(f, strings.NewReader(strings.ReplaceAll(ip.Script.Script, "\r\n", "\n"))); err != nil {
+		_ = f.Close()
 		return err
 	}
-	return nil
+	return f.Close()
 }
 
 // Pulls the docker image to be used for the installation container.
 func (ip *InstallationProcess) pullInstallationImage() error {
 	registry, registryAuth := config.Get().Docker.RegistryCredentialsForImage(ip.Script.ContainerImage)
 	if registryAuth != nil {
-		log.WithField("registry", registry).Debug("using authentication for registry")
+		slog.Debug("using authentication for registry", "registry", registry)
 	}
 
 	// Get the ImagePullOptions.
-	imagePullOptions := image.PullOptions{All: false}
+	imagePullOptions := client.ImagePullOptions{All: false}
 	if registryAuth != nil {
 		b64, err := registryAuth.Base64()
 		if err != nil {
-			log.WithError(err).Error("failed to get registry auth credentials")
+			slog.Error("failed to get registry auth credentials", "error", err)
 		}
 
 		// b64 is a string so if there is an error it will just be empty, not nil.
@@ -271,23 +334,23 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 
 	r, err := ip.client.ImagePull(ip.Server.Context(), ip.Script.ContainerImage, imagePullOptions)
 	if err != nil {
-		images, ierr := ip.client.ImageList(ip.Server.Context(), image.ListOptions{})
+		images, ierr := ip.client.ImageList(ip.Server.Context(), client.ImageListOptions{})
 		if ierr != nil {
 			// Well damn, something has gone really wrong here, just go ahead and abort there
 			// isn't much anything we can do to try and self-recover from this.
 			return ierr
 		}
 
-		for _, img := range images {
+		for _, img := range images.Items {
 			for _, t := range img.RepoTags {
 				if t != ip.Script.ContainerImage {
 					continue
 				}
 
-				log.WithFields(log.Fields{
-					"image": ip.Script.ContainerImage,
-					"err":   err.Error(),
-				}).Warn("unable to pull requested image from remote source, however the image exists locally")
+				slog.Warn("unable to pull requested image from remote source, however the image exists locally",
+					"image", ip.Script.ContainerImage,
+					"err", err.Error(),
+				)
 
 				// Okay, we found a matching container image, in that case just go ahead and return
 				// from this function, since there is nothing else we need to do here.
@@ -299,12 +362,12 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 	}
 	defer r.Close()
 
-	log.WithField("image", ip.Script.ContainerImage).Debug("pulling docker image... this could take a bit of time")
+	slog.Debug("pulling docker image... this could take a bit of time", "image", ip.Script.ContainerImage)
 
 	// Block continuation until the image has been pulled successfully.
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-		log.Debug(scanner.Text())
+		slog.Debug(scanner.Text())
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -320,13 +383,13 @@ func (ip *InstallationProcess) pullInstallationImage() error {
 // the error is returned.
 func (ip *InstallationProcess) BeforeExecute() error {
 	if err := ip.writeScriptToDisk(); err != nil {
-		return errors.WithMessage(err, "failed to write installation script to disk")
+		return fmt.Errorf("failed to write installation script to disk: %w", err)
 	}
 	if err := ip.pullInstallationImage(); err != nil {
-		return errors.WithMessage(err, "failed to pull updated installation container image for server")
+		return fmt.Errorf("failed to pull updated installation container image for server: %w", err)
 	}
 	if err := ip.RemoveContainer(); err != nil {
-		return errors.WithMessage(err, "failed to remove existing install container for server")
+		return fmt.Errorf("failed to remove existing install container for server: %w", err)
 	}
 	return nil
 }
@@ -340,29 +403,41 @@ func (ip *InstallationProcess) GetLogPath() string {
 // This grabs the logs from the process to store in the server configuration
 // directory, and then destroys the associated installation container.
 func (ip *InstallationProcess) AfterExecute(containerId string) error {
-	defer ip.RemoveContainer()
+	defer func() {
+		if err := ip.RemoveContainer(); err != nil {
+			ip.Server.Log().Warn("failed to remove installation container", "error", err)
+		}
+	}()
 
-	ip.Server.Log().WithField("container_id", containerId).Debug("pulling installation logs for server")
-	reader, err := ip.client.ContainerLogs(ip.Server.Context(), containerId, container.LogsOptions{
+	ip.Server.Log().Debug("pulling installation logs for server", "container_id", containerId)
+	reader, err := ip.client.ContainerLogs(ip.Server.Context(), containerId, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     false,
 	})
 
-	if err != nil && !client.IsErrNotFound(err) {
+	if err != nil && !cerrdefs.IsNotFound(err) {
 		return err
+	}
+	if reader != nil {
+		defer reader.Close()
 	}
 
 	f, err := os.OpenFile(ip.GetLogPath(), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	// We write the contents of the container output to a more "permanent" file so that they
 	// can be referenced after this container is deleted. We'll also include the environment
 	// variables passed into the container to make debugging things a little easier.
-	ip.Server.Log().WithField("path", ip.GetLogPath()).Debug("writing most recent installation logs to disk")
+	ip.Server.Log().Debug("writing most recent installation logs to disk", "path", ip.GetLogPath())
 
 	tmpl, err := template.New("header").Parse(`Pterodactyl Server Installation Log
 
@@ -391,11 +466,14 @@ func (ip *InstallationProcess) AfterExecute(containerId string) error {
 		return err
 	}
 
-	if _, err := io.Copy(f, reader); err != nil {
-		return err
+	if reader != nil {
+		if _, err := io.Copy(f, reader); err != nil {
+			return err
+		}
 	}
 
-	return nil
+	closed = true
+	return f.Close()
 }
 
 // Execute executes the installation process inside a specially created docker
@@ -434,20 +512,28 @@ func (ip *InstallationProcess) Execute() (string, error) {
 				ReadOnly: false,
 			},
 			{
+				// The script only needs to be read, and must not be changed while
+				// it is running.
 				Target:   "/mnt/install",
 				Source:   ip.tempDir(),
 				Type:     mount.TypeBind,
-				ReadOnly: false,
+				ReadOnly: true,
 			},
 		},
 		Resources: ip.resourceLimits(),
 		Tmpfs: map[string]string{
 			"/tmp": "rw,exec,nosuid,size=" + tmpfsSize + "M",
 		},
-		DNS:         cfg.Docker.Network.Dns,
+		DNS:         cfg.Docker.Network.DnsAddrs(),
 		LogConfig:   cfg.Docker.ContainerLogConfig(),
 		NetworkMode: container.NetworkMode(cfg.Docker.Network.Mode),
 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
+		// Install scripts run as root, and commonly install packages, so they keep
+		// the capabilities that needs. Drop the ones they do not need.
+		SecurityOpt: []string{"no-new-privileges"},
+		CapDrop: []string{
+			"setpcap", "mknod", "audit_write", "net_raw", "sys_chroot",
+		},
 	}
 
 	// Ensure the root directory for the server exists properly before attempting
@@ -458,25 +544,31 @@ func (ip *InstallationProcess) Execute() (string, error) {
 		return "", err
 	}
 
-	ip.Server.Log().WithField("install_script", ip.tempDir()+"/install.sh").Info("creating install container for server process")
+	ip.Server.Log().Info("creating install container for server process", "install_script", ip.tempDir()+"/install.sh")
 	// Remove the temporary directory when the installation process finishes for this server container.
 	defer func() {
 		if err := os.RemoveAll(ip.tempDir()); err != nil {
-			if !os.IsNotExist(err) {
-				ip.Server.Log().WithField("error", err).Warn("failed to remove temporary data directory after install process")
+			if !errors.Is(err, os.ErrNotExist) {
+				ip.Server.Log().Warn("failed to remove temporary data directory after install process", "error", err)
 			}
 		}
 	}()
 
-	r, err := ip.client.ContainerCreate(ctx, conf, hostConf, nil, nil, ip.Server.ID()+"_installer")
+	r, err := ip.client.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:     conf,
+		HostConfig: hostConf,
+		Name:       ip.Server.ID() + "_installer",
+	})
 	if err != nil {
 		return "", err
 	}
 
-	ip.Server.Log().WithField("container_id", r.ID).Info("running installation script for server in container")
-	if err := ip.client.ContainerStart(ctx, r.ID, container.StartOptions{}); err != nil {
+	ip.Server.Log().Info("running installation script for server in container", "container_id", r.ID)
+	if _, err := ip.client.ContainerStart(ctx, r.ID, client.ContainerStartOptions{}); err != nil {
 		return "", err
 	}
+
+	docker.SetCpuBurst(ctx, ip.client, r.ID, hostConf.Resources.CPUQuota)
 
 	// Process the install event in the background by listening to the stream output until the
 	// container has stopped, at which point we'll disconnect from it.
@@ -486,20 +578,22 @@ func (ip *InstallationProcess) Execute() (string, error) {
 	go func(id string) {
 		ip.Server.Events().Publish(DaemonMessageEvent, "Starting installation process, this could take a few minutes...")
 		if err := ip.StreamOutput(ctx, id); err != nil {
-			ip.Server.Log().WithField("error", err).Warn("error connecting to server install stream output")
+			ip.Server.Log().Warn("error connecting to server install stream output", "error", err)
 		}
 	}(r.ID)
 
-	sChan, eChan := ip.client.ContainerWait(ctx, r.ID, container.WaitConditionNotRunning)
+	wait := ip.client.ContainerWait(ctx, r.ID, client.ContainerWaitOptions{
+		Condition: container.WaitConditionNotRunning,
+	})
 	select {
-	case err := <-eChan:
+	case err := <-wait.Error:
 		// Once the container has stopped running we can mark the install process as being completed.
 		if err == nil {
 			ip.Server.Events().Publish(DaemonMessageEvent, "Installation process completed.")
 		} else {
 			return "", err
 		}
-	case <-sChan:
+	case <-wait.Result:
 	}
 
 	return r.ID, nil
@@ -509,7 +603,7 @@ func (ip *InstallationProcess) Execute() (string, error) {
 // the server configuration directory, as well as to a websocket listener so
 // that the process can be viewed in the panel by administrators.
 func (ip *InstallationProcess) StreamOutput(ctx context.Context, id string) error {
-	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true}
+	opts := client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Follow: true}
 	reader, err := ip.client.ContainerLogs(ctx, id, opts)
 	if err != nil {
 		return err
@@ -518,7 +612,7 @@ func (ip *InstallationProcess) StreamOutput(ctx context.Context, id string) erro
 
 	err = system.ScanReader(reader, ip.Server.Sink(system.InstallSink).Push)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		ip.Server.Log().WithFields(log.Fields{"container_id": id, "error": err}).Warn("error processing install output lines")
+		ip.Server.Log().Warn("error processing install output lines", "container_id", id, "error", err)
 	}
 	return nil
 }
@@ -535,10 +629,8 @@ func (ip *InstallationProcess) StreamOutput(ctx context.Context, id string) erro
 func (ip *InstallationProcess) resourceLimits() container.Resources {
 	limits := config.Get().Docker.InstallerLimits
 
-	// Create a copy of the configuration, so we're not accidentally making
-	// changes to the underlying server build data.
-	c := *ip.Server.Config()
-	cfg := c.Build
+	// Read a snapshot of the server build configuration under the lock.
+	cfg := ip.Server.cfg.snapshot().Build
 	if cfg.MemoryLimit < limits.Memory {
 		cfg.MemoryLimit = limits.Memory
 	}
@@ -552,13 +644,17 @@ func (ip *InstallationProcess) resourceLimits() container.Resources {
 	}
 
 	resources := cfg.AsContainerResources()
-	// Explicitly remove the PID limits for the installation container. These scripts are
-	// defined at an administrative level and users can't manually execute things like a
-	// fork bomb during this process.
-	resources.PidsLimit = nil
+	// Installation scripts can need more processes than the server itself, for example
+	// when compiling, so use a higher limit than the server's.
+	pids := max(config.Get().Docker.ContainerPidLimit, installerPidLimit)
+	resources.PidsLimit = &pids
 
 	return resources
 }
+
+// installerPidLimit is the lowest limit on the number of processes in an
+// installation container.
+const installerPidLimit int64 = 4096
 
 // SyncInstallState makes an HTTP request to the Panel instance notifying it that
 // the server has completed the installation process, and what the state of the

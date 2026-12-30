@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"emperror.dev/errors"
-
 	"github.com/pterodactyl/wings/events"
 	"github.com/pterodactyl/wings/system"
 
@@ -31,7 +29,7 @@ func (h *Handler) registerListenerEvents(ctx context.Context) {
 		if err := h.listenForServerEvents(ctx); err != nil {
 			h.Logger().Warn("error while processing server event; closing websocket connection")
 			if err := h.Connection.Close(); err != nil {
-				h.Logger().WithField("error", errors.WithStack(err)).Error("error closing websocket connection")
+				h.Logger().Error("error closing websocket connection", "error", err)
 			}
 		}
 	}()
@@ -55,29 +53,15 @@ func (h *Handler) listenForExpiration(ctx context.Context) {
 			return
 		case <-ticker.C:
 			jwt := h.GetJwt()
-			if jwt != nil {
-				if jwt.ExpirationTime.Unix()-time.Now().Unix() <= 0 {
+			if jwt != nil && jwt.ExpiresAt != nil {
+				if jwt.ExpiresAt.Unix()-time.Now().Unix() <= 0 {
 					_ = h.SendJson(Message{Event: TokenExpiredEvent})
-				} else if jwt.ExpirationTime.Unix()-time.Now().Unix() <= 60 {
+				} else if jwt.ExpiresAt.Unix()-time.Now().Unix() <= 60 {
 					_ = h.SendJson(Message{Event: TokenExpiringEvent})
 				}
 			}
 		}
 	}
-}
-
-var e = []string{
-	server.StatsEvent,
-	server.StatusEvent,
-	server.ConsoleOutputEvent,
-	server.InstallOutputEvent,
-	server.InstallStartedEvent,
-	server.InstallCompletedEvent,
-	server.DaemonMessageEvent,
-	server.BackupCompletedEvent,
-	server.BackupRestoreCompletedEvent,
-	server.TransferLogsEvent,
-	server.TransferStatusEvent,
 }
 
 // ListenForServerEvents will listen for different events happening on a server
@@ -90,7 +74,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	eventChan := make(chan []byte)
+	eventChan := make(chan []byte, 16)
 	logOutput := make(chan []byte, 8)
 	installOutput := make(chan []byte, 4)
 
@@ -99,7 +83,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	h.server.Sink(system.InstallSink).On(installOutput)
 
 	onError := func(evt string, err2 error) {
-		h.Logger().WithField("event", evt).WithField("error", err2).Error("failed to send event over server websocket")
+		h.Logger().Error("failed to send event over server websocket", "event", evt, "error", err2)
 		// Avoid race conditions by only setting the error once and then canceling
 		// the context. This way if additional processing errors come through due
 		// to a massive flood of things you still only report and stop at the first.
@@ -112,7 +96,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			break
+			// Exits through the break after the select.
 		case b := <-logOutput:
 			sendErr := h.SendJson(Message{Event: server.ConsoleOutputEvent, Args: []string{string(b)}})
 			if sendErr == nil {
@@ -163,7 +147,7 @@ func (h *Handler) listenForServerEvents(ctx context.Context) error {
 	// got canceled or because we ran into an error. If the "err" variable is nil
 	// we can assume the parent was canceled and need not perform any actions.
 	if err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 
 	return nil

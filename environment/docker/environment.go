@@ -3,13 +3,12 @@ package docker
 import (
 	"context"
 	"fmt"
-	"io"
+	"log/slog"
 	"sync"
+	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/client"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/events"
@@ -43,10 +42,12 @@ type Environment struct {
 
 	// Controls the hijacked response stream which exists only when we're attached to
 	// the running container instance.
-	stream *types.HijackedResponse
+	stream *client.HijackedResponse
 
-	// Holds the stats stream used by the polling commands so that we can easily close it out.
-	stats io.ReadCloser
+	// Serializes writes to the attached container stream so concurrent writers
+	// cannot extend each other's write deadlines.
+	cmdWriteOnce sync.Once
+	cmdWriteSem  chan struct{}
 
 	emitter *events.Bus
 
@@ -55,6 +56,11 @@ type Environment struct {
 
 	// Tracks the environment state.
 	st *system.AtomicString
+
+	// Tracks how often the attached stream has ended while the container kept
+	// running, guarded by mu.
+	reattachedAt    time.Time
+	reattachedCount int
 }
 
 // New creates a new base Docker environment. The ID passed through will be the
@@ -79,8 +85,8 @@ func New(id string, m *Metadata, c *environment.Configuration) (*Environment, er
 	return e, nil
 }
 
-func (e *Environment) log() *log.Entry {
-	return log.WithField("environment", e.Type()).WithField("container_id", e.Id)
+func (e *Environment) log() *slog.Logger {
+	return slog.With("environment", e.Type(), "container_id", e.Id)
 }
 
 func (e *Environment) Type() string {
@@ -90,10 +96,31 @@ func (e *Environment) Type() string {
 // SetStream sets the current stream value from the Docker client. If a nil
 // value is provided we assume that the stream is no longer operational and the
 // instance is effectively offline.
-func (e *Environment) SetStream(s *types.HijackedResponse) {
+func (e *Environment) SetStream(s *client.HijackedResponse) {
 	e.mu.Lock()
 	e.stream = s
 	e.mu.Unlock()
+}
+
+// clearStream clears e.stream only if it still points to target, avoiding
+// clearing a newer stream set by a subsequent Attach.
+func (e *Environment) clearStream(target *client.HijackedResponse) {
+	e.mu.Lock()
+	if e.stream == target {
+		e.stream = nil
+	}
+	e.mu.Unlock()
+}
+
+// closeStream detaches and closes the currently attached stream, if any.
+func (e *Environment) closeStream() {
+	e.mu.Lock()
+	stream := e.stream
+	e.stream = nil
+	e.mu.Unlock()
+	if stream != nil {
+		stream.Close()
+	}
 }
 
 // IsAttached determines if this process is currently attached to the
@@ -119,7 +146,7 @@ func (e *Environment) Exists() (bool, error) {
 	if err != nil {
 		// If this error is because the container instance wasn't found via Docker we
 		// can safely ignore the error and just return false.
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
@@ -132,14 +159,16 @@ func (e *Environment) Exists() (bool, error) {
 // shouldn't be a case that ever happens under correctly developed
 // circumstances).
 //
-// You can confirm if the instance wasn't found by using client.IsErrNotFound
-// from the Docker API.
+// You can confirm if the instance wasn't found by using cerrdefs.IsNotFound.
 //
 // @see docker/client/errors.go
 func (e *Environment) IsRunning(ctx context.Context) (bool, error) {
 	c, err := e.ContainerInspect(ctx)
 	if err != nil {
 		return false, err
+	}
+	if c.State == nil {
+		return false, nil
 	}
 	return c.State.Running, nil
 }
@@ -158,10 +187,13 @@ func (e *Environment) ExitState() (uint32, bool, error) {
 		// so that's a mystery that will have to go unsolved.
 		//
 		// @see https://github.com/pterodactyl/panel/issues/2003
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			return 1, false, nil
 		}
-		return 0, false, errors.WrapIf(err, "environment/docker: failed to inspect container")
+		return 0, false, fmt.Errorf("environment/docker: failed to inspect container: %w", err)
+	}
+	if c.State == nil {
+		return 1, false, nil
 	}
 	return uint32(c.State.ExitCode), c.State.OOMKilled, nil
 }
@@ -193,16 +225,20 @@ func (e *Environment) State() string {
 	return e.st.Load()
 }
 
-// SetState sets the state of the environment. This emits an event that server's
-// can hook into to take their own actions and track their own state based on
-// the environment.
-func (e *Environment) SetState(state string) {
+func validateState(state string) {
 	if state != environment.ProcessOfflineState &&
 		state != environment.ProcessStartingState &&
 		state != environment.ProcessRunningState &&
 		state != environment.ProcessStoppingState {
-		panic(errors.New(fmt.Sprintf("invalid server state received: %s", state)))
+		panic(fmt.Errorf("invalid server state received: %s", state))
 	}
+}
+
+// SetState sets the state of the environment. This emits an event that server's
+// can hook into to take their own actions and track their own state based on
+// the environment.
+func (e *Environment) SetState(state string) {
+	validateState(state)
 
 	// Emit the event to any listeners that are currently registered.
 	if e.State() != state {
@@ -210,6 +246,20 @@ func (e *Environment) SetState(state string) {
 		e.st.Store(state)
 		e.Events().Publish(environment.StateChangeEvent, state)
 	}
+}
+
+// SetStateIf atomically transitions the environment from expected to state and
+// publishes a state change event only when the transition succeeds.
+func (e *Environment) SetStateIf(expected, state string) bool {
+	validateState(state)
+	if expected == state {
+		return e.State() == state
+	}
+	if !e.st.CompareAndSwap(expected, state) {
+		return false
+	}
+	e.Events().Publish(environment.StateChangeEvent, state)
+	return true
 }
 
 func (e *Environment) SetLogCallback(f func([]byte)) {

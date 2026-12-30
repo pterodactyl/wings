@@ -3,39 +3,30 @@ package docker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-	"github.com/buger/jsonparser"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"errors"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/system"
 )
 
-var ErrNotAttached = errors.Sentinel("not attached to instance")
+var ErrNotAttached = errors.New("not attached to instance")
 
-// A custom console writer that allows us to keep a function blocked until the
-// given stream is properly closed. This does nothing special, only exists to
-// make a noop io.Writer.
-type noopWriter struct{}
-
-var _ io.Writer = noopWriter{}
-
-// Implement the required Write function to satisfy the io.Writer interface.
-func (nw noopWriter) Write(b []byte) (int, error) {
-	return len(b), nil
-}
+// commandWriteTimeout is the amount of time allowed for a command to be written
+// to the input of a server process.
+var commandWriteTimeout = time.Second * 10
 
 // Attach attaches to the docker container itself and ensures that we can pipe
 // data in and out of the process stream. This should always be called before
@@ -50,7 +41,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 		return nil
 	}
 
-	opts := container.AttachOptions{
+	opts := client.ContainerAttachOptions{
 		Stdin:  true,
 		Stdout: true,
 		Stderr: true,
@@ -58,45 +49,108 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 
 	// Set the stream again with the container.
-	if st, err := e.client.ContainerAttach(ctx, e.Id, opts); err != nil {
-		return errors.WrapIf(err, "environment/docker: error while attaching to container")
-	} else {
-		e.SetStream(&st)
+	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
+	if err != nil {
+		return fmt.Errorf("environment/docker: error while attaching to container: %w", err)
 	}
 
-	go func() {
+	stream := &st.HijackedResponse
+	e.mu.Lock()
+	if e.stream != nil {
+		e.mu.Unlock()
+		stream.Close()
+		return nil
+	}
+	e.stream = stream
+	e.mu.Unlock()
+
+	go func() { //nolint:gosec // polling intentionally outlives ctx, see below
 		// Don't use the context provided to the function, that'll cause the polling to
 		// exit unexpectedly. We want a custom context for this, the one passed to the
 		// function is to avoid a hang situation when trying to attach to a container.
 		pollCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		defer e.stream.Close()
+		defer stream.Close()
 		defer func() {
+			e.clearStream(stream)
+			// The stream can end without the container stopping, in which case it is
+			// attached to again rather than treating the server as stopped.
+			if e.reattach() {
+				return
+			}
 			e.SetState(environment.ProcessOfflineState)
-			e.SetStream(nil)
 		}()
 
 		go func() {
 			if err := e.pollResources(pollCtx); err != nil {
 				if !errors.Is(err, context.Canceled) {
-					e.log().WithField("error", err).Error("error during environment resource polling")
+					e.log().Error("error during environment resource polling", "error", err)
 				} else {
 					e.log().Warn("stopping server resource polling: context canceled")
 				}
 			}
 		}()
 
-		if err := system.ScanReader(e.stream.Reader, func(v []byte) {
+		if err := system.ScanReader(stream.Reader, func(v []byte) {
 			e.logCallbackMx.Lock()
 			defer e.logCallbackMx.Unlock()
-			e.logCallback(v)
-		}); err != nil && err != io.EOF {
-			log.WithField("error", err).WithField("container_id", e.Id).Warn("error processing scanner line in console output")
+			if e.logCallback != nil {
+				e.logCallback(v)
+			}
+		}); err != nil && !errors.Is(err, io.EOF) {
+			slog.Warn("error processing scanner line in console output", "error", err, "container_id", e.Id)
 			return
 		}
 	}()
 
 	return nil
+}
+
+// reattach is called when the attached stream ends, and attaches to the
+// container again if it is still running, returning true if the container is
+// still running. If that keeps happening, or attaching fails, the container is
+// terminated rather than left running without being managed.
+func (e *Environment) reattach() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
+	defer cancel()
+
+	c, err := e.ContainerInspect(ctx)
+	if err != nil || c.State == nil || !c.State.Running {
+		return false
+	}
+
+	e.mu.Lock()
+	if time.Since(e.reattachedAt) > time.Minute*5 {
+		e.reattachedAt = time.Now()
+		e.reattachedCount = 0
+	}
+	e.reattachedCount++
+	count := e.reattachedCount
+	e.mu.Unlock()
+
+	if count <= 3 {
+		e.log().Warn("lost the attached stream for a running container, attaching again")
+		err := e.Attach(ctx)
+		if err == nil {
+			return true
+		}
+		// The container may have only just stopped, in which case it is handled like
+		// any other stop so that crash detection still applies.
+		if c, ierr := e.ContainerInspect(ctx); ierr == nil && c.State != nil && !c.State.Running {
+			return false
+		}
+		e.log().Error("failed to attach to running container", "error", err)
+	}
+
+	e.log().Error("unable to stay attached to running container, terminating it")
+	// Attaching may have used up the time allowed by ctx, which would leave the
+	// container running without being managed.
+	tctx, tcancel := context.WithTimeout(context.Background(), time.Second*30)
+	defer tcancel()
+	if err := e.Terminate(tctx, "SIGKILL"); err != nil {
+		e.log().Error("failed to terminate container", "error", err)
+	}
+	return true
 }
 
 // InSituUpdate performs an in-place update of the Docker container's resource
@@ -107,28 +161,38 @@ func (e *Environment) InSituUpdate() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, err := e.ContainerInspect(ctx); err != nil {
+	c, err := e.ContainerInspect(ctx)
+	if err != nil {
 		// If the container doesn't exist for some reason there really isn't anything
 		// we can do to fix that in this process (it doesn't make sense at least). In those
 		// cases just return without doing anything since we still want to save the configuration
 		// to the disk.
 		//
 		// We'll let a boot process make modifications to the container if needed at this point.
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
-		return errors.Wrap(err, "environment/docker: could not inspect container")
+		return fmt.Errorf("environment/docker: could not inspect container: %w", err)
+	}
+
+	// The kernel rejects a CFS quota lower than the current burst, so remove the
+	// burst before updating the limits and re-apply it afterwards.
+	if c.State != nil {
+		e.clearCpuBurst(c.State.Pid)
 	}
 
 	// CPU pinning cannot be removed once it is applied to a container. The same is true
 	// for removing memory limits, a container must be re-created.
 	//
 	// @see https://github.com/moby/moby/issues/41946
-	if _, err := e.client.ContainerUpdate(ctx, e.Id, container.UpdateConfig{
-		Resources: e.Configuration.Limits().AsContainerResources(),
+	resources := e.Configuration.Limits().AsContainerResources()
+	if _, err := e.client.ContainerUpdate(ctx, e.Id, client.ContainerUpdateOptions{
+		Resources: &resources,
 	}); err != nil {
-		return errors.Wrap(err, "environment/docker: could not update container")
+		return fmt.Errorf("environment/docker: could not update container: %w", err)
 	}
+
+	e.applyCpuBurst(ctx)
 	return nil
 }
 
@@ -143,13 +207,17 @@ func (e *Environment) Create() error {
 	// container anyways.
 	if _, err := e.ContainerInspect(ctx); err == nil {
 		return nil
-	} else if !client.IsErrNotFound(err) {
-		return errors.WrapIf(err, "environment/docker: failed to inspect container")
+	} else if !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("environment/docker: failed to inspect container: %w", err)
 	}
 
+	e.mu.RLock()
+	image := e.meta.Image
+	e.mu.RUnlock()
+
 	// Try to pull the requested image before creating the container.
-	if err := e.ensureImageExists(e.meta.Image); err != nil {
-		return errors.WithStackIf(err)
+	if err := e.ensureImageExists(image); err != nil {
+		return err
 	}
 
 	cfg := config.Get()
@@ -182,8 +250,8 @@ func (e *Environment) Create() error {
 		OpenStdin:    true,
 		Tty:          true,
 		ExposedPorts: a.Exposed(),
-		Image:        strings.TrimPrefix(e.meta.Image, "~"),
-		Env:          e.Configuration.EnvironmentVariables(),
+		Image:        strings.TrimPrefix(image, "~"),
+		Env:          evs,
 		Labels:       labels,
 	}
 
@@ -200,13 +268,13 @@ func (e *Environment) Create() error {
 		networkName := "ip-" + strings.ReplaceAll(strings.ReplaceAll(a.DefaultMapping.Ip, ".", "-"), ":", "-")
 		networkMode = container.NetworkMode(networkName)
 
-		if _, err := e.client.NetworkInspect(ctx, networkName, network.InspectOptions{}); err != nil {
-			if !client.IsErrNotFound(err) {
+		if _, err := e.client.NetworkInspect(ctx, networkName, client.NetworkInspectOptions{}); err != nil {
+			if !cerrdefs.IsNotFound(err) {
 				return err
 			}
 
 			enableIPv6 := false
-			if _, err := e.client.NetworkCreate(ctx, networkName, network.CreateOptions{
+			if _, err := e.client.NetworkCreate(ctx, networkName, client.NetworkCreateOptions{
 				Driver:     "bridge",
 				EnableIPv6: &enableIPv6,
 				Internal:   false,
@@ -241,7 +309,7 @@ func (e *Environment) Create() error {
 		// from the Panel.
 		Resources: e.Configuration.Limits().AsContainerResources(),
 
-		DNS: cfg.Docker.Network.Dns,
+		DNS: cfg.Docker.Network.DnsAddrs(),
 
 		// Configure logging for the container to make it easier on the Daemon to grab
 		// the server output. Ensure that we don't use too much space on the host machine
@@ -259,8 +327,12 @@ func (e *Environment) Create() error {
 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
 	}
 
-	if _, err := e.client.ContainerCreate(ctx, conf, hostConf, nil, nil, e.Id); err != nil {
-		return errors.Wrap(err, "environment/docker: failed to create container")
+	if _, err := e.client.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:     conf,
+		HostConfig: hostConf,
+		Name:       e.Id,
+	}); err != nil {
+		return fmt.Errorf("environment/docker: failed to create container: %w", err)
 	}
 
 	return nil
@@ -272,7 +344,7 @@ func (e *Environment) Destroy() error {
 	// We set it to stopping than offline to prevent crash detection from being triggered.
 	e.SetState(environment.ProcessStoppingState)
 
-	err := e.client.ContainerRemove(context.Background(), e.Id, container.RemoveOptions{
+	_, err := e.client.ContainerRemove(context.Background(), e.Id, client.ContainerRemoveOptions{
 		RemoveVolumes: true,
 		RemoveLinks:   false,
 		Force:         true,
@@ -284,47 +356,126 @@ func (e *Environment) Destroy() error {
 	// exist on the system. We're just a step ahead of ourselves in that case.
 	//
 	// @see https://github.com/pterodactyl/panel/issues/2001
-	if err != nil && client.IsErrNotFound(err) {
+	if err != nil && cerrdefs.IsNotFound(err) {
 		return nil
 	}
 
 	return err
 }
 
+func (e *Environment) commandWriteSem() chan struct{} {
+	e.cmdWriteOnce.Do(func() {
+		e.cmdWriteSem = make(chan struct{}, 1)
+	})
+	return e.cmdWriteSem
+}
+
 // SendCommand sends the specified command to the stdin of the running container
 // instance. There is no confirmation that this data is sent successfully, only
 // that it gets pushed into the stdin.
 func (e *Environment) SendCommand(c string) error {
-	if !e.IsAttached() {
-		return errors.Wrap(ErrNotAttached, "environment/docker: cannot send command to container")
+	return e.sendCommandContext(context.Background(), c)
+}
+
+func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
+	// Commands may not contain control characters, other than tabs.
+	if strings.ContainsFunc(c, func(r rune) bool {
+		return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f
+	}) {
+		return errors.New("environment/docker: command contains control characters")
 	}
 
 	e.mu.RLock()
-	defer e.mu.RUnlock()
+	stream := e.stream
+	stop := e.meta.Stop
+	e.mu.RUnlock()
+	if stream == nil {
+		return fmt.Errorf("environment/docker: cannot send command to container: %w", ErrNotAttached)
+	}
 
 	// If the command being processed is the same as the process stop command then we
 	// want to mark the server as entering the stopping state otherwise the process will
 	// stop and Wings will think it has crashed and attempt to restart it.
-	if e.meta.Stop.Type == "command" && c == e.meta.Stop.Value {
+	if stop.Type == "command" && c == stop.Value {
 		e.SetState(environment.ProcessStoppingState)
 	}
 
-	_, err := e.stream.Conn.Write([]byte(c + "\n"))
+	deadline := time.Now().Add(commandWriteTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 
-	return errors.Wrap(err, "environment/docker: could not write to container stream")
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", context.DeadlineExceeded)
+	}
+
+	// Serialize stream writes so concurrent callers cannot extend the write
+	// deadline of a blocked write.
+	sem := e.commandWriteSem()
+	timer := time.NewTimer(wait)
+	select {
+	case sem <- struct{}{}:
+		timer.Stop()
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		timer.Stop()
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", ctx.Err())
+	case <-timer.C:
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", context.DeadlineExceeded)
+	}
+
+	// Re-read the stream after acquiring the write lock in case it changed.
+	e.mu.RLock()
+	stream = e.stream
+	e.mu.RUnlock()
+	if stream == nil {
+		return fmt.Errorf("environment/docker: cannot send command to container: %w", ErrNotAttached)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", err)
+	}
+
+	// The process may never read its input, so don't wait forever for there to be
+	// room for the command.
+	_ = stream.Conn.SetWriteDeadline(deadline)
+
+	var watchDone chan struct{}
+	if ctx.Done() != nil {
+		watchDone = make(chan struct{})
+		doneCh := watchDone
+		conn := stream.Conn
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.SetWriteDeadline(time.Now())
+			case <-doneCh:
+			}
+		}()
+	}
+
+	_, err := stream.Conn.Write([]byte(c + "\n"))
+	if watchDone != nil {
+		close(watchDone)
+	}
+
+	if err != nil {
+		return fmt.Errorf("environment/docker: could not write to container stream: %w", err)
+	}
+	return nil
 }
 
 // Readlog reads the log file for the server. This does not care if the server
 // is running or not, it will simply try to read the last X bytes of the file
 // and return them.
 func (e *Environment) Readlog(lines int) ([]string, error) {
-	r, err := e.client.ContainerLogs(context.Background(), e.Id, container.LogsOptions{
+	r, err := e.client.ContainerLogs(context.Background(), e.Id, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Tail:       strconv.Itoa(lines),
 	})
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	defer r.Close()
 
@@ -362,15 +513,15 @@ func (e *Environment) ensureImageExists(img string) error {
 
 	registry, registryAuth := config.Get().Docker.RegistryCredentialsForImage(img)
 	if registryAuth != nil {
-		log.WithField("registry", registry).Debug("using authentication for registry")
+		slog.Debug("using authentication for registry", "registry", registry)
 	}
 
 	// Get the ImagePullOptions.
-	imagePullOptions := image.PullOptions{All: false}
+	imagePullOptions := client.ImagePullOptions{All: false}
 	if registryAuth != nil {
 		b64, err := registryAuth.Base64()
 		if err != nil {
-			log.WithError(err).Error("failed to get registry auth credentials")
+			slog.Error("failed to get registry auth credentials", "error", err)
 		}
 
 		// b64 is a string so if there is an error it will just be empty, not nil.
@@ -379,24 +530,24 @@ func (e *Environment) ensureImageExists(img string) error {
 
 	out, err := e.client.ImagePull(ctx, img, imagePullOptions)
 	if err != nil {
-		images, ierr := e.client.ImageList(ctx, image.ListOptions{})
+		images, ierr := e.client.ImageList(ctx, client.ImageListOptions{})
 		if ierr != nil {
 			// Well damn, something has gone really wrong here, just go ahead and abort there
 			// isn't much anything we can do to try and self-recover from this.
-			return errors.Wrap(ierr, "environment/docker: failed to list images")
+			return fmt.Errorf("environment/docker: failed to list images: %w", ierr)
 		}
 
-		for _, img2 := range images {
+		for _, img2 := range images.Items {
 			for _, t := range img2.RepoTags {
 				if t != img {
 					continue
 				}
 
-				log.WithFields(log.Fields{
-					"image":        img,
-					"container_id": e.Id,
-					"err":          err.Error(),
-				}).Warn("unable to pull requested image from remote source, however the image exists locally")
+				slog.Warn("unable to pull requested image from remote source, however the image exists locally",
+					"image", img,
+					"container_id", e.Id,
+					"err", err.Error(),
+				)
 
 				// Okay, we found a matching container image, in that case just go ahead and return
 				// from this function, since there is nothing else we need to do here.
@@ -404,29 +555,30 @@ func (e *Environment) ensureImageExists(img string) error {
 			}
 		}
 
-		return errors.Wrapf(err, "environment/docker: failed to pull \"%s\" image for server", img)
+		return fmt.Errorf("environment/docker: failed to pull \"%s\" image for server: %w", img, err)
 	}
 	defer out.Close()
 
-	log.WithField("image", img).Debug("pulling docker image... this could take a bit of time")
+	slog.Debug("pulling docker image... this could take a bit of time", "image", img)
 
 	// I'm not sure what the best approach here is, but this will block execution until the image
 	// is done being pulled, which is what we need.
 	scanner := bufio.NewScanner(out)
 
 	for scanner.Scan() {
-		b := scanner.Bytes()
-		status, _ := jsonparser.GetString(b, "status")
-		progress, _ := jsonparser.GetString(b, "progress")
-
-		e.Events().Publish(environment.DockerImagePullStatus, status+" "+progress)
+		var evt struct {
+			Status   string `json:"status"`
+			Progress string `json:"progress"`
+		}
+		_ = json.Unmarshal(scanner.Bytes(), &evt)
+		e.Events().Publish(environment.DockerImagePullStatus, evt.Status+" "+evt.Progress)
 	}
 
 	if err := scanner.Err(); err != nil {
 		return err
 	}
 
-	log.WithField("image", img).Debug("completed docker image pull")
+	slog.Debug("completed docker image pull", "image", img)
 
 	return nil
 }

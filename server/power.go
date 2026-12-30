@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/environment"
+	"github.com/pterodactyl/wings/system"
 )
 
 type PowerAction string
@@ -64,7 +65,7 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 	}
 
 	lockId, _ := uuid.NewUUID()
-	log := s.Log().WithField("lock_id", lockId.String()).WithField("action", action)
+	log := s.Log().With("lock_id", lockId.String(), "action", action)
 
 	cleanup := func() {
 		log.Info("releasing exclusive lock for power action")
@@ -76,7 +77,7 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 		wait = waitSeconds[0]
 	}
 
-	log.WithField("wait_seconds", wait).Debug("acquiring power action lock for instance")
+	log.Debug("acquiring power action lock for instance", "wait_seconds", wait)
 	// Only attempt to acquire a lock on the process if this is not a termination event. We want to
 	// just allow those events to pass right through for good reason. If a server is currently trying
 	// to process a power action but has gotten stuck you still should be able to pass through the
@@ -93,13 +94,13 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 			// time than that passes an error will be propagated back up the chain and this
 			// request will be aborted.
 			if err := s.powerLock.TryAcquire(ctx); err != nil {
-				return errors.Wrap(err, fmt.Sprintf("could not acquire lock on power action after %d seconds", wait))
+				return fmt.Errorf("%s: %w", fmt.Sprintf("could not acquire lock on power action after %d seconds", wait), err)
 			}
 		} else {
 			// If no wait duration was provided we will attempt to immediately acquire the lock
 			// and bail out with a context deadline error if it is not acquired immediately.
 			if err := s.powerLock.Acquire(); err != nil {
-				return errors.Wrap(err, "failed to acquire exclusive lock for power actions")
+				return fmt.Errorf("failed to acquire exclusive lock for power actions: %w", err)
 			}
 		}
 
@@ -115,6 +116,9 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 		if err := s.powerLock.Acquire(); err == nil {
 			log.Info("acquired exclusive lock on power actions, processing event...")
 			defer cleanup()
+		} else if errors.Is(err, system.ErrLockerDestroyed) {
+			// The server is being deleted.
+			return err
 		} else {
 			log.Warn("failed to acquire exclusive lock, ignoring failure for termination event")
 		}
@@ -169,9 +173,11 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 // Execute a few functions before actually calling the environment start commands. This ensures
 // that everything is ready to go for environment booting, and that the server can even be started.
 func (s *Server) onBeforeStart() error {
+	// Sync also applies the new environment variables and process resource limits
+	// to the environment.
 	s.Log().Info("syncing server configuration with panel")
 	if err := s.Sync(); err != nil {
-		return errors.WithMessage(err, "unable to sync server data from Panel instance")
+		return fmt.Errorf("unable to sync server data from Panel instance: %w", err)
 	}
 
 	// Disallow start & restart if the server is suspended. Do this check after performing a sync
@@ -179,10 +185,6 @@ func (s *Server) onBeforeStart() error {
 	if s.IsSuspended() {
 		return ErrSuspended
 	}
-
-	// Ensure we sync the server information with the environment so that any new environment variables
-	// and process resource limits are correctly applied.
-	s.SyncWithEnvironment()
 
 	// If a server has unlimited disk space, we don't care enough to block the startup to check remaining.
 	// However, we should trigger a size anyway, as it'd be good to kick it off for other processes.
@@ -210,7 +212,7 @@ func (s *Server) onBeforeStart() error {
 		// Ensure all the server file permissions are set correctly before booting the process.
 		s.Log().Debug("chowning server root directory...")
 		if err := s.Filesystem().Chown("/"); err != nil {
-			return errors.WithMessage(err, "failed to chown root server directory during pre-boot process")
+			return fmt.Errorf("failed to chown root server directory during pre-boot process: %w", err)
 		}
 	}
 

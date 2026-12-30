@@ -2,11 +2,12 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/environment"
@@ -32,12 +33,13 @@ func postServerTransfer(c *gin.Context) {
 
 	s := ExtractServer(c)
 
-	// Check if the server is already being transferred.
-	// There will be another endpoint for resetting this value either by deleting the
-	// server, or by canceling the transfer.
-	if s.IsTransferring() {
+	// Mark the server as being transferred, which blocks it from starting. This
+	// fails if a transfer is already in progress, or if the server is being
+	// installed or restored. There will be another endpoint for resetting this
+	// value either by deleting the server, or by canceling the transfer.
+	if !s.StartTransferring() {
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
-			"error": "A transfer is already in progress for this server.",
+			"error": "The server cannot be transferred while it is being transferred, installed, or restored.",
 		})
 		return
 	}
@@ -46,18 +48,12 @@ func postServerTransfer(c *gin.Context) {
 
 	notifyPanelOfFailure := func() {
 		if err := manager.Client().SetTransferStatus(context.Background(), s.ID(), false); err != nil {
-			s.Log().WithField("subsystem", "transfer").
-				WithField("status", false).
-				WithError(err).
-				Error("failed to set transfer status")
+			s.Log().Error("failed to set transfer status", "subsystem", "transfer", "status", false, "error", err)
 		}
 
 		s.Events().Publish(server.TransferStatusEvent, "failure")
 		s.SetTransferring(false)
 	}
-
-	// Block the server from starting while we are transferring it.
-	s.SetTransferring(true)
 
 	// Ensure the server is offline. Sometimes a "No such container" error gets through
 	// which means the server is already stopped. We can ignore that.
@@ -68,28 +64,36 @@ func postServerTransfer(c *gin.Context) {
 			false,
 		); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such container") {
 			s.SetTransferring(false)
-			middleware.CaptureAndAbort(c, errors.Wrap(err, "failed to stop server for transfer"))
+			middleware.CaptureAndAbort(c, fmt.Errorf("failed to stop server for transfer: %w", err))
 			return
 		}
 	}
 
 	// Create a new transfer instance for this server.
 	trnsfr := transfer.New(context.Background(), s)
-	transfer.Outgoing().Add(trnsfr)
+	if !transfer.Outgoing().Add(trnsfr) {
+		trnsfr.Cancel()
+		s.SetTransferring(false)
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "A transfer is already in progress for this server.",
+		})
+		return
+	}
 
 	go func() {
+		defer trnsfr.Cancel()
 		defer transfer.Outgoing().Remove(trnsfr)
 
 		if _, err := trnsfr.PushArchiveToTarget(data.URL, data.Token); err != nil {
 			notifyPanelOfFailure()
 
-			if err == context.Canceled {
+			if errors.Is(err, context.Canceled) {
 				trnsfr.Log().Debug("canceled")
 				trnsfr.SendMessage("Canceled.")
 				return
 			}
 
-			trnsfr.Log().WithError(err).Error("failed to push archive to target")
+			trnsfr.Log().Error("failed to push archive to target", "error", err)
 			return
 		}
 

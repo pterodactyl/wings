@@ -1,65 +1,48 @@
 package environment
 
 import (
+	"path/filepath"
 	"testing"
 
-	"github.com/docker/go-connections/nat"
+	"github.com/moby/moby/api/types/network"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pterodactyl/wings/config"
 )
 
-func configureNetwork(t *testing.T, ispn bool) {
-	t.Helper()
-
-	cfg, err := config.NewAtPath("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Docker.Network.Interface = "172.18.0.1"
-	cfg.Docker.Network.ISPN = ispn
+// Loopback bindings are removed when ISPN is enabled, including a port that is
+// listed more than once.
+func TestDockerBindingsIspnHandlesRepeatedLoopbackPort(t *testing.T) {
+	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	require.NoError(t, err)
+	cfg.AuthenticationToken = "test-token"
+	cfg.Docker.Network.ISPN = true
 	config.Set(cfg)
+
+	a := Allocations{Mappings: map[string][]int{"127.0.0.1": {25565, 25565}}}
+	require.NotPanics(t, func() {
+		out := a.DockerBindings()
+		assert.NotContains(t, out, network.MustParsePort("25565/tcp"))
+		assert.NotContains(t, out, network.MustParsePort("25565/udp"))
+		assert.Empty(t, a.Exposed())
+	})
 }
 
-func TestAllocationsDockerBindingsRewritesLocalhostBindings(t *testing.T) {
-	configureNetwork(t, false)
+// Without ISPN, loopback bindings use the Docker network interface and other
+// bindings are kept.
+func TestDockerBindingsReplaceLoopbackAddress(t *testing.T) {
+	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	require.NoError(t, err)
+	cfg.AuthenticationToken = "test-token"
+	cfg.Docker.Network.Interface = "172.18.0.1"
+	config.Set(cfg)
 
-	allocations := Allocations{
-		Mappings: map[string][]int{
-			"127.0.0.1": {25565, 25565},
-		},
+	a := Allocations{Mappings: map[string][]int{"127.0.0.1": {25565}, "10.0.0.5": {25565}}}
+	out := a.DockerBindings()
+	var ips []string
+	for _, b := range out[network.MustParsePort("25565/tcp")] {
+		ips = append(ips, b.HostIP.String())
 	}
-
-	bindings := allocations.DockerBindings()
-	for _, port := range []nat.Port{"25565/tcp", "25565/udp"} {
-		got := bindings[port]
-		if len(got) != 2 {
-			t.Fatalf("expected two bindings for %s, got %d", port, len(got))
-		}
-		for _, binding := range got {
-			if binding.HostIP != "172.18.0.1" {
-				t.Fatalf("expected binding for %s to use interface IP, got %q", port, binding.HostIP)
-			}
-		}
-	}
-}
-
-func TestAllocationsDockerBindingsDropsLocalhostBindingsForISPN(t *testing.T) {
-	configureNetwork(t, true)
-
-	allocations := Allocations{
-		Mappings: map[string][]int{
-			"127.0.0.1": {25565, 25565},
-		},
-	}
-
-	bindings := allocations.DockerBindings()
-	for _, port := range []nat.Port{"25565/tcp", "25565/udp"} {
-		if got, ok := bindings[port]; ok {
-			t.Fatalf("expected no bindings for %s, got %d", port, len(got))
-		}
-	}
-
-	if exposed := allocations.Exposed(); len(exposed) != 0 {
-		t.Fatalf("expected no exposed ports, got %d", len(exposed))
-	}
+	assert.ElementsMatch(t, []string{"172.18.0.1", "10.0.0.5"}, ips)
 }

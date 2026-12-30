@@ -1,12 +1,14 @@
 package tokens
 
 import (
+	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/apex/log"
-	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // The time at which Wings was booted. No JWT's created before this time are allowed to
@@ -26,31 +28,97 @@ var wingsBootTime = time.Now()
 // is booted this listing is fetched from the panel and the Websocket is dynamically updated.
 //
 // deprecated: prefer use of userDenylist
-var denylist sync.Map
-var userDenylist sync.Map
+var (
+	denylist          sync.Map
+	userDenylist      sync.Map
+	denylistLastSweep atomic.Int64
+)
+
+const (
+	denylistRetention     = 24 * time.Hour
+	denylistSweepInterval = time.Hour
+)
+
+func sweepDenylists(now time.Time) {
+	last := denylistLastSweep.Load()
+	nowNs := now.UnixNano()
+	if nowNs-last < int64(denylistSweepInterval) {
+		return
+	}
+	if !denylistLastSweep.CompareAndSwap(last, nowNs) {
+		return
+	}
+	cutoff := now.Add(-denylistRetention)
+	denylist.Range(func(key, value any) bool {
+		if t, ok := value.(time.Time); ok && t.Before(cutoff) {
+			denylist.Delete(key)
+		}
+		return true
+	})
+	userDenylist.Range(func(key, value any) bool {
+		if t, ok := value.(time.Time); ok && t.Before(cutoff) {
+			userDenylist.Delete(key)
+		}
+		return true
+	})
+}
 
 // Adds a JTI to the denylist by marking any JWTs generated before the current time as
 // being invalid if they use the same JTI.
 //
 // deprecated: prefer the use of DenyForServer
 func DenyJTI(jti string) {
-	log.WithField("jti", jti).Debugf("adding \"%s\" to JTI denylist", jti)
+	slog.Debug(fmt.Sprintf("adding \"%s\" to JTI denylist", jti), "jti", jti)
 
-	denylist.Store(jti, time.Now())
+	now := time.Now()
+	denylist.Store(jti, now)
+	sweepDenylists(now)
 }
 
 // DenyForServer adds a user UUID to the denylist marking any existing JWTs issued
 // to the user as being invalid. This is associated with the user.
 func DenyForServer(s string, u string) {
-	log.WithField("user_uuid", u).WithField("server_uuid", s).Debugf("denying all JWTs created at or before current time for user \"%s\"", u)
+	slog.Debug(fmt.Sprintf("denying all JWTs created at or before current time for user \"%s\"", u), "user_uuid", u, "server_uuid", s)
 
-	userDenylist.Store(strings.Join([]string{s, u}, ":"), time.Now())
+	now := time.Now()
+	userDenylist.Store(strings.Join([]string{s, u}, ":"), now)
+	sweepDenylists(now)
+}
+
+// Checks if a user-bound JWT has been denied because it was issued before Wings
+// booted, or before the Panel revoked the user's access to a server.
+func isDenylisted(payload *jwt.RegisteredClaims, serverUUID, userUUID string) bool {
+	// A token without all of the claims needed to check revocation cannot be
+	// safely accepted.
+	if payload.IssuedAt == nil || serverUUID == "" || userUUID == "" {
+		return true
+	}
+
+	if payload.IssuedAt.Before(wingsBootTime) {
+		return true
+	}
+
+	// This list is deprecated, but we maintain the check here so that custom
+	// instances are able to continue working. We'll remove it in a future release.
+	if t, ok := denylist.Load(payload.ID); ok {
+		if !payload.IssuedAt.After(t.(time.Time)) {
+			return true
+		}
+	}
+
+	if t, ok := userDenylist.Load(strings.Join([]string{serverUUID, userUUID}, ":")); ok {
+		if !payload.IssuedAt.After(t.(time.Time)) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // WebsocketPayload defines the JWT payload for a websocket connection. This JWT is passed along to
 // the websocket after it has been connected to by sending an "auth" event.
 type WebsocketPayload struct {
-	jwt.Payload
+	jwt.RegisteredClaims
 	sync.RWMutex
 	Scoped
 
@@ -59,12 +127,12 @@ type WebsocketPayload struct {
 	Permissions []string `json:"permissions"`
 }
 
-// Returns the JWT payload.
-func (p *WebsocketPayload) GetPayload() *jwt.Payload {
+// Returns the JWT registered claims.
+func (p *WebsocketPayload) GetPayload() *jwt.RegisteredClaims {
 	p.RLock()
 	defer p.RUnlock()
 
-	return &p.Payload
+	return &p.RegisteredClaims
 }
 
 // Returns the UUID of the server associated with this JWT.
@@ -79,36 +147,7 @@ func (p *WebsocketPayload) GetServerUuid() string {
 // before Wings was booted, or because we have denied all tokens with the same JTI
 // occurring before a set time.
 func (p *WebsocketPayload) Denylisted() bool {
-	// If there is no IssuedAt present for the token, we cannot validate the token so
-	// just immediately mark it as not valid.
-	if p.IssuedAt == nil {
-		return true
-	}
-
-	// If the time that the token was issued is before the time at which Wings was booted
-	// then the token is invalid for our purposes, even if the token "has permission".
-	if p.IssuedAt.Time.Before(wingsBootTime) {
-		return true
-	}
-
-	// Finally, if the token was issued before a time that is currently denied for this
-	// token instance, ignore the permissions response.
-	//
-	// This list is deprecated, but we maintain the check here so that custom instances
-	// are able to continue working. We'll remove it in a future release.
-	if t, ok := denylist.Load(p.JWTID); ok {
-		if p.IssuedAt.Time.Before(t.(time.Time)) {
-			return true
-		}
-	}
-
-	if t, ok := userDenylist.Load(strings.Join([]string{p.ServerUUID, p.UserUUID}, ":")); ok {
-		if p.IssuedAt.Time.Before(t.(time.Time)) {
-			return true
-		}
-	}
-
-	return false
+	return isDenylisted(&p.RegisteredClaims, p.ServerUUID, p.UserUUID)
 }
 
 // Checks if the given token payload has a permission string.

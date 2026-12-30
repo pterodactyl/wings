@@ -2,9 +2,8 @@ package router
 
 import (
 	"bufio"
-	"context"
 	"io"
-	"mime/multipart"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,9 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
 
@@ -31,6 +30,10 @@ import (
 func getServerFileContents(c *gin.Context) {
 	s := middleware.ExtractServer(c)
 	p := strings.TrimLeft(c.Query("file"), "/")
+	if err := s.Filesystem().IsIgnored(p); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
 	f, st, err := s.Filesystem().File(p)
 	if err != nil {
 		middleware.CaptureAndAbort(c, err)
@@ -81,7 +84,18 @@ func getServerListDirectory(c *gin.Context) {
 	if stats, err := s.Filesystem().ListDirectory(dir); err != nil {
 		middleware.CaptureAndAbort(c, err)
 	} else {
-		c.JSON(http.StatusOK, stats)
+		// Entries on the denylist are not shown.
+		visible := make([]filesystem.Stat, 0, len(stats))
+		for _, st := range stats {
+			p := path.Join(dir, st.Name())
+			if st.IsDir() {
+				p += "/"
+			}
+			if s.Filesystem().IsIgnored(p) == nil {
+				visible = append(visible, st)
+			}
+		}
+		c.JSON(http.StatusOK, visible)
 	}
 }
 
@@ -89,6 +103,14 @@ type renameFile struct {
 	To   string `json:"to"`
 	From string `json:"from"`
 }
+
+const (
+	// maxBatchFileEntries caps the number of file entries processed in a single
+	// batch rename, delete, or chmod request.
+	maxBatchFileEntries = 1000
+	// maxBatchFileWorkers bounds concurrent goroutines used by batch file ops.
+	maxBatchFileWorkers = 8
+)
 
 // Renames (or moves) files for a server.
 func putServerRenameFiles(c *gin.Context) {
@@ -109,8 +131,15 @@ func putServerRenameFiles(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
 	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 	// Loop over the array of files passed in and perform the move or rename action against each.
 	for _, p := range data.Files {
 		pf := path.Join(data.Root, p.From)
@@ -130,10 +159,7 @@ func putServerRenameFiles(c *gin.Context) {
 				if err := fs.Rename(pf, pt); err != nil {
 					// Return nil if the error is an is not exists.
 					if errors.Is(err, os.ErrNotExist) {
-						s.Log().WithField("error", err).
-							WithField("from_path", pf).
-							WithField("to_path", pt).
-							Warn("failed to rename: source or target does not exist")
+						s.Log().Warn("failed to rename: source or target does not exist", "error", err, "from_path", pf, "to_path", pt)
 						return nil
 					}
 					return err
@@ -201,13 +227,24 @@ func postServerDeleteFiles(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
-	g, ctx := errgroup.WithContext(context.Background())
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 
 	// Loop over the array of files passed in and delete them. If any of the file deletions
 	// fail just abort the process entirely.
 	for _, p := range data.Files {
 		pi := path.Join(data.Root, p)
+		if err := s.Filesystem().IsIgnored(pi); err != nil {
+			middleware.CaptureAndAbort(c, err)
+			return
+		}
 
 		g.Go(func() error {
 			select {
@@ -296,9 +333,10 @@ func postServerPullRemoteFile(c *gin.Context) {
 
 	u, err := url.Parse(data.URL)
 	if err != nil {
-		if e, ok := err.(*url.Error); ok {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"error": "An error occurred while parsing that URL: " + e.Err.Error(),
+				"error": "An error occurred while parsing that URL: " + urlErr.Err.Error(),
 			})
 			return
 		}
@@ -326,14 +364,14 @@ func postServerPullRemoteFile(c *gin.Context) {
 	})
 
 	download := func() error {
-		s.Log().WithField("download_id", dl.Identifier).WithField("url", u.String()).Info("starting pull of remote file to disk")
+		s.Log().Info("starting pull of remote file to disk", "download_id", dl.Identifier, "url", u.String())
 		if err := dl.Execute(); err != nil {
 			if !downloader.IsDownloadError(err) {
-				s.Log().WithField("download_id", dl.Identifier).WithField("error", err).Error("failed to pull remote file")
+				s.Log().Error("failed to pull remote file", "download_id", dl.Identifier, "error", err)
 			}
 			return err
 		}
-		s.Log().WithField("download_id", dl.Identifier).Info("completed pull of remote file")
+		s.Log().Info("completed pull of remote file", "download_id", dl.Identifier)
 		return nil
 	}
 
@@ -351,7 +389,7 @@ func postServerPullRemoteFile(c *gin.Context) {
 		if downloader.IsDownloadError(err) {
 			var message = "The URL or IP address provided could not be resolved to a valid destination."
 			if errors.Is(err, downloader.ErrDownloadFailed) {
-				s.Log().WithField("identifier", dl.Identifier).WithField("error", err).Warn("failed to download remote file")
+				s.Log().Warn("failed to download remote file", "identifier", dl.Identifier, "error", err)
 
 				message = "An error was encountered while trying to download this file. Please try again later."
 			}
@@ -397,6 +435,10 @@ func postServerCreateDirectory(c *gin.Context) {
 		return
 	}
 
+	if err := s.Filesystem().IsIgnored(path.Join(data.Path, data.Name)); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
 	if err := s.Filesystem().CreateDirectory(data.Name, data.Path); err != nil {
 		if err.Error() == "not a directory" {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
@@ -427,6 +469,12 @@ func postServerCompressFiles(c *gin.Context) {
 	if len(data.Files) == 0 {
 		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
 			"error": "No files were passed through to be compressed.",
+		})
+		return
+	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			"error": "Cannot compress more than the maximum allowed number of files in a single request.",
 		})
 		return
 	}
@@ -463,12 +511,12 @@ func postServerDecompressFiles(c *gin.Context) {
 	}
 
 	s := middleware.ExtractServer(c)
-	lg := middleware.ExtractLogger(c).WithFields(log.Fields{"root_path": data.RootPath, "file": data.File})
+	lg := middleware.ExtractLogger(c).With("root_path", data.RootPath, "file", data.File)
 	lg.Debug("checking if space is available for file decompression")
-	err := s.Filesystem().SpaceAvailableForDecompression(context.Background(), data.RootPath, data.File)
+	err := s.Filesystem().SpaceAvailableForDecompression(c.Request.Context(), data.RootPath, data.File)
 	if err != nil {
 		if filesystem.IsErrorCode(err, filesystem.ErrCodeUnknownArchive) {
-			lg.WithField("error", err).Warn("failed to decompress file: unknown archive format")
+			lg.Warn("failed to decompress file: unknown archive format", "error", err)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "The archive provided is in a format Wings does not understand."})
 			return
 		}
@@ -477,12 +525,12 @@ func postServerDecompressFiles(c *gin.Context) {
 	}
 
 	lg.Info("starting file decompression")
-	if err := s.Filesystem().DecompressFile(context.Background(), data.RootPath, data.File); err != nil {
+	if err := s.Filesystem().DecompressFile(c.Request.Context(), data.RootPath, data.File); err != nil {
 		// If the file is busy for some reason just return a nicer error to the user since there is not
 		// much we specifically can do. They'll need to stop the running server process in order to overwrite
 		// a file like this.
 		if strings.Contains(err.Error(), "text file busy") {
-			lg.WithField("error", errors.WithStackIf(err)).Warn("failed to decompress file: text file busy")
+			lg.Warn("failed to decompress file: text file busy", "error", err)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"error": "One or more files this archive is attempting to overwrite are currently in use by another process. Please try again.",
 			})
@@ -510,7 +558,7 @@ func postServerChmodFile(c *gin.Context) {
 	}
 
 	if err := c.BindJSON(&data); err != nil {
-		log.Debug(err.Error())
+		slog.Debug(err.Error())
 		return
 	}
 
@@ -520,11 +568,22 @@ func postServerChmodFile(c *gin.Context) {
 		})
 		return
 	}
+	if len(data.Files) > maxBatchFileEntries {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files were provided in a single request.",
+		})
+		return
+	}
 
-	g, ctx := errgroup.WithContext(context.Background())
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
 
 	// Loop over the array of files passed in and perform the move or rename action against each.
 	for _, p := range data.Files {
+		if err := s.Filesystem().IsIgnored(path.Join(data.Root, p.File)); err != nil {
+			middleware.CaptureAndAbort(c, err)
+			return
+		}
 		g.Go(func() error {
 			select {
 			case <-ctx.Done():
@@ -565,6 +624,54 @@ func postServerChmodFile(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+const (
+	// maxUploadParts caps the number of multipart parts processed in a single upload request.
+	maxUploadParts = 1000
+	// maxUploadDuration caps how long a single upload request may remain open.
+	maxUploadDuration = time.Hour
+	// maxUploadBatchMultiplier bounds total bytes across all parts in one upload request.
+	maxUploadBatchMultiplier = 10
+)
+
+var (
+	errUploadTooLarge     = errors.New("router: uploaded file is larger than the upload limit")
+	errUploadUnauthorized = errors.New("router: upload authorization is no longer valid")
+)
+
+func uploadAuthorized(token *tokens.UploadPayload, s *server.Server) bool {
+	if token.Denylisted() || s.IsSuspended() || s.IsInProtectedState() || s.Context().Err() != nil {
+		return false
+	}
+	if token.ExpiresAt != nil && time.Now().After(token.ExpiresAt.Time) {
+		return false
+	}
+	return true
+}
+
+type uploadCheckingReader struct {
+	r     io.Reader
+	token *tokens.UploadPayload
+	s     *server.Server
+	rem   *int64
+}
+
+func (u *uploadCheckingReader) Read(p []byte) (int, error) {
+	if !uploadAuthorized(u.token, u.s) {
+		return 0, errUploadUnauthorized
+	}
+	n, err := u.r.Read(p)
+	if n > 0 && u.rem != nil {
+		*u.rem -= int64(n)
+		if *u.rem < 0 {
+			return n, errUploadTooLarge
+		}
+	}
+	if err == nil && !uploadAuthorized(u.token, u.s) {
+		return n, errUploadUnauthorized
+	}
+	return n, err
+}
+
 func postServerUploadFiles(c *gin.Context) {
 	manager := middleware.ExtractManager(c)
 
@@ -575,25 +682,28 @@ func postServerUploadFiles(c *gin.Context) {
 	}
 
 	s, ok := manager.Get(token.ServerUuid)
-	if !ok || !token.IsUniqueRequest() || !token.HasScope(tokens.FileUpload) {
+	if !ok || !uploadAuthorized(&token, s) || !token.IsUniqueRequest() || !token.HasScope(tokens.FileUpload) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
 		return
 	}
 
-	form, err := c.MultipartForm()
+	// Bound the upload lifetime to the token expiration (capped by maxUploadDuration).
+	middleware.ClearDeadlines(c)
+	deadline := time.Now().Add(maxUploadDuration)
+	if token.ExpiresAt != nil && token.ExpiresAt.Before(deadline) {
+		deadline = token.ExpiresAt.Time
+	}
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(deadline)
+
+	// Read the files one part at a time and write each straight to the server's
+	// disk.
+	reader, err := c.Request.MultipartReader()
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 			"error": "Failed to get multipart form data from request.",
-		})
-		return
-	}
-
-	headers, ok := form.File["files"]
-	if !ok {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-			"error": "No files were found on the request body.",
 		})
 		return
 	}
@@ -602,45 +712,99 @@ func postServerUploadFiles(c *gin.Context) {
 
 	maxFileSize := config.Get().Api.UploadLimit
 	maxFileSizeBytes := maxFileSize * 1024 * 1024
-	var totalSize int64
-	for _, header := range headers {
-		if header.Size > maxFileSizeBytes {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"error": "File " + header.Filename + " is larger than the maximum file upload size of " + strconv.FormatInt(maxFileSize, 10) + " MB.",
-			})
-			return
+	var remainingTotal *int64
+	if maxFileSizeBytes > 0 {
+		total := maxFileSizeBytes * maxUploadBatchMultiplier
+		if total/maxUploadBatchMultiplier != maxFileSizeBytes {
+			total = maxFileSizeBytes
 		}
-		totalSize += header.Size
+		remainingTotal = &total
 	}
 
-	for _, header := range headers {
-		// We run this in a different method so I can use defer without any of
-		// the consequences caused by calling it in a loop.
-		if err := handleFileUpload(filepath.Join(directory, header.Filename), s, header); err != nil {
+	var (
+		found bool
+		parts int
+	)
+	for {
+		if !uploadAuthorized(&token, s) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error": "Upload authorization is no longer valid.",
+			})
+			return
+		}
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error": "Failed to get multipart form data from request.",
+			})
+			return
+		}
+		parts++
+		if parts > maxUploadParts {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+				"error": "Too many files were included in a single upload request.",
+			})
+			return
+		}
+		if part.FormName() != "files" || part.FileName() == "" {
+			continue
+		}
+		found = true
+
+		name := part.FileName()
+		checked := &uploadCheckingReader{
+			r:     part,
+			token: &token,
+			s:     s,
+			rem:   remainingTotal,
+		}
+		if err := handleFileUpload(filepath.Join(directory, name), s, checked, maxFileSizeBytes); err != nil {
+			if errors.Is(err, errUploadUnauthorized) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "Upload authorization is no longer valid.",
+				})
+				return
+			}
+			if errors.Is(err, errUploadTooLarge) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error": "File " + name + " is larger than the maximum file upload size of " + strconv.FormatInt(maxFileSize, 10) + " MB.",
+				})
+				return
+			}
 			middleware.CaptureAndAbort(c, err)
 			return
-		} else {
-			s.SaveActivity(s.NewRequestActivity(token.UserUuid, c.ClientIP()), server.ActivityFileUploaded, models.ActivityMeta{
-				"file":      header.Filename,
-				"directory": filepath.Clean(directory),
-			})
 		}
+		s.SaveActivity(s.NewRequestActivity(token.UserUuid, c.ClientIP()), server.ActivityFileUploaded, models.ActivityMeta{
+			"file":      name,
+			"directory": filepath.Clean(directory),
+		})
+	}
+
+	if !found {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			"error": "No files were found on the request body.",
+		})
 	}
 }
 
-func handleFileUpload(p string, s *server.Server, header *multipart.FileHeader) error {
-	file, err := header.Open()
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
+// handleFileUpload writes an uploaded file to p, refusing it if it is larger
+// than limit bytes.
+func handleFileUpload(p string, s *server.Server, r io.Reader, limit int64) error {
 	if err := s.Filesystem().IsIgnored(p); err != nil {
 		return err
 	}
 
-	if err := s.Filesystem().Write(p, file, header.Size, 0o644); err != nil {
+	n, err := s.Filesystem().WriteFrom(p, io.LimitReader(r, limit+1))
+	if err != nil {
+		_ = s.Filesystem().Delete(p)
 		return err
+	}
+	if n > limit {
+		_ = s.Filesystem().Delete(p)
+		return errUploadTooLarge
 	}
 	return nil
 }

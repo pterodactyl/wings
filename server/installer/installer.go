@@ -2,9 +2,9 @@ package installer
 
 import (
 	"context"
+	"fmt"
 
-	"emperror.dev/errors"
-	"github.com/asaskevich/govalidator"
+	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server"
@@ -24,23 +24,23 @@ type ServerDetails struct {
 // have been passed along in the request. This should be manually run before
 // calling Execute().
 func New(ctx context.Context, manager *server.Manager, details ServerDetails) (*Installer, error) {
-	if !govalidator.IsUUIDv4(details.UUID) {
+	if u, err := uuid.Parse(details.UUID); err != nil || u.Version() != 4 {
 		return nil, NewValidationError("uuid provided was not in a valid format")
 	}
 
 	c, err := manager.Client().GetServerConfiguration(ctx, details.UUID)
 	if err != nil {
 		if !remote.IsRequestError(err) {
-			return nil, errors.WithStackIf(err)
+			return nil, err
 		}
-		return nil, errors.WrapIf(err, "installer: could not get server configuration from remote API")
+		return nil, fmt.Errorf("installer: could not get server configuration from remote API: %w", err)
 	}
 
 	// Create a new server instance using the configuration we wrote to the disk
 	// so that everything gets instantiated correctly on the struct.
-	s, err := manager.InitServer(c)
+	s, err := manager.InitServer(details.UUID, c)
 	if err != nil {
-		return nil, errors.WrapIf(err, "installer: could not init server instance")
+		return nil, fmt.Errorf("installer: could not init server instance: %w", err)
 	}
 	i := Installer{server: s, StartOnCompletion: details.StartOnCompletion}
 	return &i, nil

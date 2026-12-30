@@ -3,11 +3,11 @@ package middleware
 import (
 	"crypto/subtle"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -28,7 +28,7 @@ func AttachRequestID() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := uuid.New().String()
 		c.Set("request_id", id)
-		c.Set("logger", log.WithField("request_id", id))
+		c.Set("logger", slog.With("request_id", id))
 		c.Header("X-Request-Id", id)
 		c.Next()
 	}
@@ -57,7 +57,7 @@ func AttachApiClient(client remote.Client) gin.HandlerFunc {
 // at the time it is called the stack will be attached.
 func CaptureAndAbort(c *gin.Context, err error) {
 	c.Abort()
-	c.Error(errors.WithStackDepthIf(err, 1))
+	_ = c.Error(err)
 }
 
 // CaptureErrors is custom handler function allowing for errors bubbled up by
@@ -105,7 +105,7 @@ func SetAccessControlHeaders() gin.HandlerFunc {
 		// CORS for Private Networks (RFC1918)
 		// @see https://developer.chrome.com/blog/private-network-access-update/?utm_source=devtools
 		if allowPrivateNetwork {
-			c.Header("Access-Control-Request-Private-Network", "true")
+			c.Header("Access-Control-Allow-Private-Network", "true")
 		}
 
 		// Maximum age allowable under Chromium v76 is 2 hours, so just use that since
@@ -153,7 +153,7 @@ func ServerExists() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "The requested resource does not exist on this instance."})
 			return
 		}
-		c.Set("logger", ExtractLogger(c).WithField("server_id", s.ID()))
+		c.Set("logger", ExtractLogger(c).With("server_id", s.ID()))
 		c.Set("server", s)
 		c.Next()
 	}
@@ -182,8 +182,18 @@ func RequireAuthorization() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "You are not authorized to access this endpoint."})
 			return
 		}
+		ClearDeadlines(c)
 		c.Next()
 	}
+}
+
+// ClearDeadlines removes the deadlines the server applies to requests that have
+// not authenticated, so that an authenticated request is able to send and
+// receive large bodies, such as file uploads, downloads and server transfers.
+func ClearDeadlines(c *gin.Context) {
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 }
 
 // RemoteDownloadEnabled checks if remote downloads are enabled for this instance
@@ -202,12 +212,12 @@ func RemoteDownloadEnabled() gin.HandlerFunc {
 // ExtractLogger pulls the logger out of the request context and returns it. By
 // default this will include the request ID, but may also include the server ID
 // if that middleware has been used in the chain by the time it is called.
-func ExtractLogger(c *gin.Context) *log.Entry {
+func ExtractLogger(c *gin.Context) *slog.Logger {
 	v, ok := c.Get("logger")
 	if !ok {
 		panic("middleware/middleware: cannot extract logger: not present in request context")
 	}
-	return v.(*log.Entry)
+	return v.(*slog.Logger)
 }
 
 // ExtractServer will return the server from the gin.Context or panic if it is

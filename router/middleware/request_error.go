@@ -2,12 +2,12 @@ package middleware
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
+	"errors"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pterodactyl/wings/server"
@@ -28,7 +28,7 @@ func NewError(err error) *RequestError {
 		// Attach a stacktrace to the error if it is missing at this point and mark it
 		// as originating from the location where NewError was called, rather than this
 		// specific point in the code.
-		err: errors.WithStackDepthIf(err, 1),
+		err: err,
 	}
 }
 
@@ -51,14 +51,14 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 	reqId := c.Writer.Header().Get("X-Request-Id")
 
 	// Generate the base logger instance, attaching the unique request ID and
-	// the URL that was requested.
-	event := log.WithField("request_id", reqId).WithField("url", c.Request.URL.String())
+	// the path that was requested.
+	event := slog.With("request_id", reqId, "url", c.Request.URL.Path)
 	// If there is a server present in the gin.Context stack go ahead and pull it
 	// and attach that server UUID to the logs as well so that we can see what specific
 	// server triggered this error.
 	if s, ok := c.Get("server"); ok {
 		if s, ok := s.(*server.Server); ok {
-			event = event.WithField("server_id", s.ID())
+			event = event.With("server_id", s.ID())
 		}
 	}
 
@@ -68,10 +68,12 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 		// canceled" error is generally when a request is terminated before all of the
 		// logic is finished running.
 		if errors.Is(re.err, context.DeadlineExceeded) {
-			re.SetStatus(http.StatusGatewayTimeout)
+			status = http.StatusGatewayTimeout
+			re.SetStatus(status)
 			re.SetMessage("The server could not process this request in time, please try again.")
-		} else if strings.Contains(re.Cause().Error(), "context canceled") {
-			re.SetStatus(http.StatusBadRequest)
+		} else if errors.Is(re.err, context.Canceled) {
+			status = http.StatusBadRequest
+			re.SetStatus(status)
 			re.SetMessage("Request aborted by client.")
 		}
 	}
@@ -80,9 +82,9 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 	// to the requester but an error is encountered. This can happen if there is an issue
 	// marshaling a struct placed into a c.JSON() call (or c.AbortWithJSON() call).
 	if status >= 500 || c.Writer.Status() != 200 {
-		event.WithField("status", status).WithField("error", re.err).Error("error while handling HTTP request")
+		event.Error("error while handling HTTP request", "status", status, "error", re.err)
 	} else {
-		event.WithField("status", status).WithField("error", re.err).Debug("error handling HTTP request (not a server error)")
+		event.Debug("error handling HTTP request (not a server error)", "status", status, "error", re.err)
 	}
 	if re.msg == "" {
 		re.msg = "An unexpected error was encountered while processing this request"
@@ -119,7 +121,9 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrNotExist) ||
 		filesystem.IsErrorCode(err, filesystem.ErrCodePathResolution) ||
-		strings.Contains(err.Error(), "resolves to a location outside the server root") {
+		errors.Is(err, filesystem.ErrBadPathResolution) ||
+		strings.Contains(err.Error(), "resolves to a location outside the server root") ||
+		strings.Contains(err.Error(), "path escapes from parent") {
 		return http.StatusNotFound, "The requested resources was not found on the system."
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) || strings.Contains(err.Error(), "filesystem: file access prohibited") {
@@ -128,13 +132,17 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) || strings.Contains(err.Error(), "filesystem: is a directory") {
 		return http.StatusBadRequest, "Cannot perform that action: file is a directory."
 	}
+	if filesystem.IsErrorCode(err, filesystem.ErrCodeNotRegular) || errors.Is(err, filesystem.ErrNotRegular) {
+		return http.StatusBadRequest, "Cannot perform that action: not a regular file."
+	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) || strings.Contains(err.Error(), "filesystem: not enough disk space") {
 		return http.StatusBadRequest, "There is not enough disk space available to perform that action."
 	}
 	if strings.HasSuffix(err.Error(), "file name too long") {
 		return http.StatusBadRequest, "Cannot perform that action: file name is too long."
 	}
-	if e, ok := err.(*os.SyscallError); ok && e.Syscall == "readdirent" {
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) && sysErr.Syscall == "readdirent" {
 		return http.StatusNotFound, "The requested directory does not exist."
 	}
 	return 0, ""

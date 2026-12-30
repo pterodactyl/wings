@@ -1,169 +1,193 @@
 package filesystem
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
 	"io"
 	iofs "io/fs"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"syscall"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/klauspost/compress/zip"
 	"github.com/mholt/archives"
-
-	"github.com/pterodactyl/wings/internal/ufs"
-	"github.com/pterodactyl/wings/server/filesystem/archiverext"
 )
 
 // CompressFiles compresses all the files matching the given paths in the
-// specified directory. This function also supports passing nested paths to only
-// compress certain files and folders when working in a larger directory. This
-// effectively creates a local backup, but rather than ignoring specific files
-// and folders, it takes an allow-list of files and folders.
-//
-// All paths are relative to the dir that is passed in as the first argument,
-// and the compressed file will be placed at that location named
-// `archive-{date}.tar.gz`.
-func (fs *Filesystem) CompressFiles(dir string, paths []string) (ufs.FileInfo, error) {
-	a := &Archive{Filesystem: fs, BaseDirectory: dir, Files: paths}
-	d := path.Join(
-		dir,
-		fmt.Sprintf("archive-%s.tar.gz", strings.ReplaceAll(time.Now().Format(time.RFC3339), ":", "")),
+// specified directory. All paths are relative to dir, and the compressed file
+// is placed in dir named `archive-{date}.tar.gz`.
+func (fs *Filesystem) CompressFiles(dir string, paths []string) (os.FileInfo, error) {
+	cleanDir, err := cleanRelative(dir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := fs.openRoot()
+	if err != nil {
+		return nil, err
+	}
+
+	a := &Archive{Filesystem: fs, BaseDirectory: dir, Files: paths, SkipDenylisted: true}
+	name := fmt.Sprintf("archive-%s", strings.ReplaceAll(time.Now().Format(time.RFC3339), ":", ""))
+
+	// Never write into an existing file, such as an archive created by another
+	// request within the same second.
+	var (
+		d string
+		f *os.File
 	)
-	f, err := fs.unixFS.OpenFile(d, ufs.O_WRONLY|ufs.O_CREATE, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	cw := ufs.NewCountedWriter(f)
-	if err := a.Stream(context.Background(), cw); err != nil {
-		return nil, err
-	}
-	if cw.BytesWritten() < 0 || !fs.unixFS.CanFit(cw.BytesWritten()) {
-		_ = fs.unixFS.Remove(d)
-		return nil, newFilesystemError(ErrCodeDiskSpace, nil)
-	}
-	fs.unixFS.Add(cw.BytesWritten())
-	return f.Stat()
-}
-
-func (fs *Filesystem) archiverFileSystem(ctx context.Context, p string) (iofs.FS, io.Closer, error) {
-	f, err := fs.unixFS.Open(p)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Do not use defer to close `f`, it will likely be used later.
-
-	format, _, err := archives.Identify(ctx, filepath.Base(p), f)
-	if err != nil && !errors.Is(err, archives.NoMatch) {
-		_ = f.Close()
-		return nil, nil, err
-	}
-
-	// Reset the file reader.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-
-	if format != nil {
-		switch ff := format.(type) {
-		case archives.Zip:
-			// zip.Reader is more performant than ArchiveFS, because zip.Reader caches content information
-			// and zip.Reader can open several content files concurrently because of io.ReaderAt requirement
-			// while ArchiveFS can't.
-			// zip.Reader doesn't suffer from issue #330 and #310 according to local test (but they should be fixed anyway)
-			reader, err := zip.NewReader(f, info.Size())
-			if err != nil {
-				_ = f.Close()
-				return nil, nil, err
-			}
-			return reader, f, nil
-		case archives.Extraction:
-			return &archives.ArchiveFS{Stream: io.NewSectionReader(f, 0, info.Size()), Format: ff, Context: ctx}, f, nil
-		case archives.Compression:
-			return archiverext.FileFS{File: f, Compression: ff}, f, nil
+	for i := 0; ; i++ {
+		fileName := name + ".tar.gz"
+		if i > 0 {
+			fileName = fmt.Sprintf("%s-%d.tar.gz", name, i)
+		}
+		d = fileName
+		if cleanDir != "." {
+			d = path.Join(cleanDir, fileName)
+		}
+		f, err = root.OpenFile(d, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NONBLOCK, 0o644)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) || i >= 100 {
+			return nil, mapRootError(d, err)
 		}
 	}
-	_ = f.Close()
-	return nil, nil, archives.NoMatch
+
+	// Count every write to the archive against the disk limit as it happens, so
+	// that archives being created at the same time cannot each use all the space
+	// that is left.
+	qf := newQuotaFile(fs, f, 0)
+	if err := a.Stream(context.Background(), qf); err != nil {
+		_ = qf.Close()
+		_ = fs.Delete(d)
+		return nil, err
+	}
+	st, err := qf.Stat()
+	if err != nil {
+		_ = qf.Close()
+		return nil, err
+	}
+	if err := qf.Close(); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
+
+// maxArchiveEntryNameLength is the longest name an entry in an archive can have,
+// which matches the longest path that can be created on Linux.
+const maxArchiveEntryNameLength = 4096
 
 // SpaceAvailableForDecompression looks through a given archive and determines
 // if decompressing it would put the server over its allocated disk space limit.
 func (fs *Filesystem) SpaceAvailableForDecompression(ctx context.Context, dir string, file string) error {
-	// Don't waste time trying to determine this if we know the server will have the space for
-	// it since there is no limit.
 	if fs.MaxDisk() <= 0 {
 		return nil
 	}
 
-	fsys, archive, err := fs.archiverFileSystem(ctx, filepath.Join(dir, file))
+	clean, err := cleanRelative(filepath.Join(dir, file))
 	if err != nil {
-		if errors.Is(err, archives.NoMatch) {
-			return newFilesystemError(ErrCodeUnknownArchive, err)
-		}
 		return err
 	}
-	defer archive.Close()
-
-	var size atomic.Int64
-	return iofs.WalkDir(fsys, ".", func(path string, d iofs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
-		select {
-		case <-ctx.Done():
-			// Stop walking if the context is canceled.
-			return ctx.Err()
-		default:
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			fileSize := info.Size()
-			if fileSize <= 0 {
-				return nil
-			}
-			current := size.Load()
-			if fileSize > math.MaxInt64-current {
-				return newFilesystemError(ErrCodeDiskSpace, nil)
-			}
-			next := current + fileSize
-			if !fs.unixFS.CanFit(next) {
-				return newFilesystemError(ErrCodeDiskSpace, nil)
-			}
-			size.Store(next)
-			return nil
-		}
-	})
-}
-
-// DecompressFile will decompress a file in a given directory by using the
-// archiver tool to infer the file type and go from there. This will walk over
-// all the files within the given archive and ensure that there is not a
-// zip-slip attack being attempted by validating that the final path is within
-// the server data directory.
-func (fs *Filesystem) DecompressFile(ctx context.Context, dir string, file string) error {
-	f, err := fs.unixFS.Open(filepath.Join(dir, file))
+	f, err := fs.openRegular(clean)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	// Identify the type of archive we are dealing with.
+	if isLzip(f) {
+		return newFilesystemError(ErrCodeUnknownArchive, archives.NoMatch)
+	}
+
+	format, _, err := archives.Identify(ctx, filepath.Base(file), f)
+	if err != nil && !errors.Is(err, archives.NoMatch) {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	var size int64
+	add := func(name string, n int64) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if len(name) > maxArchiveEntryNameLength || len(filepath.Join(dir, name)) > maxArchiveEntryNameLength {
+			return errors.New("filesystem: archive contains an entry with a name that is too long")
+		}
+		if n <= 0 {
+			return nil
+		}
+		if n > math.MaxInt64-size {
+			return newFilesystemError(ErrCodeDiskSpace, nil)
+		}
+		size += n
+		if !fs.quota.CanFit(size) {
+			return newFilesystemError(ErrCodeDiskSpace, nil)
+		}
+		return nil
+	}
+
+	switch ff := format.(type) {
+	case archives.Zip:
+		reader, err := zip.NewReader(f, info.Size())
+		if err != nil {
+			return err
+		}
+		for _, e := range reader.File {
+			if e.UncompressedSize64 > math.MaxInt64 {
+				return newFilesystemError(ErrCodeDiskSpace, nil)
+			}
+			if err := add(e.Name, int64(e.UncompressedSize64)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case archives.Extraction:
+		return ff.Extract(ctx, io.NewSectionReader(f, 0, info.Size()), func(ctx context.Context, e archives.FileInfo) error {
+			return add(e.NameInArchive, e.Size())
+		})
+	case archives.Compression:
+		return add(file, info.Size())
+	}
+	return newFilesystemError(ErrCodeUnknownArchive, archives.NoMatch)
+}
+
+// isLzip reports whether the file starts with the lzip magic number.
+func isLzip(r io.ReaderAt) bool {
+	var magic [4]byte
+	n, _ := r.ReadAt(magic[:], 0)
+	return n == len(magic) && string(magic[:]) == "LZIP"
+}
+
+// DecompressFile decompresses an archive in dir while validating that every
+// extracted path remains within the server data directory.
+func (fs *Filesystem) DecompressFile(ctx context.Context, dir string, file string) error {
+	clean, err := cleanRelative(filepath.Join(dir, file))
+	if err != nil {
+		return err
+	}
+	f, err := fs.openRegular(clean)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if isLzip(f) {
+		return newFilesystemError(ErrCodeUnknownArchive, archives.NoMatch)
+	}
+
 	format, input, err := archives.Identify(ctx, filepath.Base(file), f)
 	if err != nil {
 		if errors.Is(err, archives.NoMatch) {
@@ -180,8 +204,10 @@ func (fs *Filesystem) DecompressFile(ctx context.Context, dir string, file strin
 	})
 }
 
-// ExtractStreamUnsafe .
-func (fs *Filesystem) ExtractStreamUnsafe(ctx context.Context, dir string, r io.Reader) error {
+// ExtractTransfer extracts the archive of a server that is being transferred to
+// this node into the server's directory. Every file is kept, including ones the
+// denylist would refuse, since they are the server's own files.
+func (fs *Filesystem) ExtractTransfer(ctx context.Context, r io.Reader) error {
 	format, input, err := archives.Identify(ctx, "archive.tar.gz", r)
 	if err != nil {
 		if errors.Is(err, archives.NoMatch) {
@@ -190,38 +216,40 @@ func (fs *Filesystem) ExtractStreamUnsafe(ctx context.Context, dir string, r io.
 		return err
 	}
 	return fs.extractStream(ctx, extractStreamOptions{
-		Directory: dir,
-		Format:    format,
-		Reader:    input,
+		Directory:    "/",
+		Format:       format,
+		Reader:       input,
+		KeepDenylist: true,
 	})
 }
 
 type extractStreamOptions struct {
-	// The directory to extract the archive to.
-	Directory string
-	// File name of the archive.
-	FileName string
-	// Format of the archive.
-	Format archives.Format
-	// Reader for the archive.
-	Reader io.Reader
+	Directory    string
+	FileName     string
+	Format       archives.Format
+	Reader       io.Reader
+	KeepDenylist bool
 }
 
 func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptions) error {
-	// See if it's a compressed archive, such as TAR or a ZIP
 	ex, ok := opts.Format.(archives.Extractor)
 	if !ok {
-		// If not, check if it's a single-file compression, such as
-		// .log.gz, .sql.gz, and so on
 		de, ok := opts.Format.(archives.Decompressor)
 		if !ok {
 			return nil
 		}
 
-		// Strip the compression suffix
-		p := filepath.Join(opts.Directory, strings.TrimSuffix(opts.FileName, opts.Format.Extension()))
+		ext := opts.Format.Extension()
+		outName := opts.FileName
+		if ext != "" && len(outName) > len(ext) && strings.EqualFold(outName[len(outName)-len(ext):], ext) {
+			outName = outName[:len(outName)-len(ext)]
+		}
+		srcPath := filepath.Clean(filepath.Join(opts.Directory, opts.FileName))
+		p := filepath.Clean(filepath.Join(opts.Directory, outName))
+		if p == srcPath {
+			p = srcPath + ".decompressed"
+		}
 
-		// Make sure it's not ignored
 		if err := fs.IsIgnored(p); err != nil {
 			return nil
 		}
@@ -232,60 +260,51 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		}
 		defer reader.Close()
 
-		// Open the file for creation/writing
-		f, err := fs.unixFS.OpenFile(p, ufs.O_WRONLY|ufs.O_CREATE, 0o644)
-		if err != nil {
-			return err
+		if _, err := fs.WriteFrom(p, reader); err != nil {
+			return wrapError(err, opts.FileName)
 		}
-		defer f.Close()
-
-		// Read in 4 KB chunks
-		buf := make([]byte, 4096)
-		for {
-			n, err := reader.Read(buf)
-			if n > 0 {
-
-				// Check quota before writing the chunk
-				if quotaErr := fs.HasSpaceFor(int64(n)); quotaErr != nil {
-					return quotaErr
-				}
-
-				// Write the chunk
-				if _, writeErr := f.Write(buf[:n]); writeErr != nil {
-					return writeErr
-				}
-
-				// Add to quota
-				fs.addDisk(int64(n))
-			}
-
-			if err != nil {
-				// EOF are expected
-				if err == io.EOF {
-					break
-				}
-
-				// Return any other
-				return err
-			}
-		}
-
 		return nil
 	}
 
-	// Decompress and extract archive
 	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
-		p := filepath.Join(opts.Directory, f.NameInArchive)
-		// If it is ignored, just don't do anything with the entry and skip over it.
-		if err := fs.IsIgnored(p); err != nil {
-			return nil
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		// Create directories explicitly; an empty one has no file to create it
-		// implicitly and would otherwise be dropped during extraction.
+		if len(f.NameInArchive) > maxArchiveEntryNameLength {
+			return errors.New("filesystem: archive contains an entry with a name that is too long")
+		}
+		p := filepath.Join(opts.Directory, f.NameInArchive)
+		if len(p) > maxArchiveEntryNameLength {
+			return errors.New("filesystem: archive contains an entry with a name that is too long")
+		}
+		if !opts.KeepDenylist {
+			if err := fs.IsIgnored(p); err != nil {
+				return nil
+			}
+		}
 		if f.IsDir() {
 			if err := fs.mkdirAll(p, 0o755); err != nil {
 				return wrapError(err, opts.FileName)
 			}
+			return nil
+		}
+		if f.Mode()&iofs.ModeSymlink != 0 {
+			if f.LinkTarget == "" {
+				return nil
+			}
+			if err := fs.mkdirAll(filepath.Dir(p), 0o755); err != nil {
+				return wrapError(err, opts.FileName)
+			}
+			if err := fs.Symlink(f.LinkTarget, p); err != nil && !errors.Is(err, os.ErrExist) {
+				return wrapError(err, opts.FileName)
+			}
+			return nil
+		}
+		// Hard links, devices and other special files are not extracted.
+		if !f.Mode().IsRegular() {
+			return nil
+		}
+		if h, ok := f.Header.(*tar.Header); ok && h.Typeflag == tar.TypeLink {
 			return nil
 		}
 		r, err := f.Open()
@@ -296,7 +315,6 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		if err := fs.Write(p, r, f.Size(), f.Mode()); err != nil {
 			return wrapError(err, opts.FileName)
 		}
-		// Update the file modification time to the one set in the archive.
 		if err := fs.Chtimes(p, f.ModTime(), f.ModTime()); err != nil {
 			return wrapError(err, opts.FileName)
 		}

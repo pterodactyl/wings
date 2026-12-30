@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,14 +10,14 @@ import (
 	"strconv"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/cenkalti/backoff/v4"
-	"github.com/juju/ratelimit"
+	"errors"
+	"github.com/cenkalti/backoff/v5"
 	"github.com/mholt/archives"
 
 	"github.com/pterodactyl/wings/config"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server/filesystem"
+	"github.com/pterodactyl/wings/system"
 )
 
 type S3Backup struct {
@@ -55,14 +56,18 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 	if err := s.validateIdentifier(); err != nil {
 		return nil, err
 	}
-	defer s.Remove()
+	defer func() {
+		if err := s.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.log().Warn("failed to remove local copy of backup", "error", err)
+		}
+	}()
 
 	a := &filesystem.Archive{
 		Filesystem: fsys,
 		Ignore:     ignore,
 	}
 
-	s.log().WithField("path", s.Path()).Info("creating backup for server")
+	s.log().Info("creating backup for server", "path", s.Path())
 	if err := a.Create(ctx, s.Path()); err != nil {
 		return nil, err
 	}
@@ -70,7 +75,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 
 	rc, err := os.Open(s.Path())
 	if err != nil {
-		return nil, errors.Wrap(err, "backup: could not read archive from disk")
+		return nil, fmt.Errorf("backup: could not read archive from disk: %w", err)
 	}
 	defer rc.Close()
 
@@ -80,7 +85,7 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 	}
 	ad, err := s.Details(ctx, parts)
 	if err != nil {
-		return nil, errors.WrapIf(err, "backup: failed to get archive details after upload")
+		return nil, fmt.Errorf("backup: failed to get archive details after upload: %w", err)
 	}
 	return ad, nil
 }
@@ -94,10 +99,8 @@ func (s *S3Backup) Generate(ctx context.Context, fsys *filesystem.Filesystem, ig
 // on the machine when writing files to the disk.
 func (s *S3Backup) Restore(ctx context.Context, r io.Reader, callback RestoreCallback) error {
 	reader := r
-	// Steal the logic we use for making backups which will be applied when restoring
-	// this specific backup. This allows us to prevent overloading the disk unintentionally.
 	if writeLimit := int64(config.Get().System.Backups.WriteLimit * 1024 * 1024); writeLimit > 0 {
-		reader = ratelimit.Reader(r, ratelimit.NewBucketWithRate(float64(writeLimit), writeLimit))
+		reader = system.NewRateLimitReader(ctx, r, writeLimit)
 	}
 	if err := format.Extract(ctx, reader, func(ctx context.Context, f archives.FileInfo) error {
 		r, err := f.Open()
@@ -122,15 +125,15 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 	if err != nil {
 		return nil, err
 	}
-	s.log().WithField("size", size).Debug("got size of backup")
+	s.log().Debug("got size of backup", "size", size)
 
 	s.log().Debug("attempting to get S3 upload urls from Panel...")
-	urls, err := s.client.GetBackupRemoteUploadURLs(context.Background(), s.Backup.Uuid, size)
+	urls, err := s.client.GetBackupRemoteUploadURLs(ctx, s.Backup.Uuid, size)
 	if err != nil {
 		return nil, err
 	}
 	s.log().Debug("got S3 upload urls from the Panel")
-	s.log().WithField("parts", len(urls.Parts)).Info("attempting to upload backup to s3 endpoint...")
+	s.log().Info("attempting to upload backup to s3 endpoint...", "parts", len(urls.Parts))
 
 	uploader := newS3FileUploader(rc)
 	for i, part := range urls.Parts {
@@ -147,16 +150,16 @@ func (s *S3Backup) generateRemoteRequest(ctx context.Context, rc io.ReadCloser) 
 		// Attempt to upload the part.
 		etag, err := uploader.uploadPart(ctx, part, partSize)
 		if err != nil {
-			s.log().WithField("part_id", i+1).WithError(err).Warn("failed to upload part")
+			s.log().Warn("failed to upload part", "part_id", i+1, "error", err)
 			return nil, err
 		}
 		uploader.uploadedParts = append(uploader.uploadedParts, remote.BackupPart{
 			ETag:       etag,
 			PartNumber: i + 1,
 		})
-		s.log().WithField("part_id", i+1).Info("successfully uploaded backup part")
+		s.log().Info("successfully uploaded backup part", "part_id", i+1)
 	}
-	s.log().WithField("parts", len(urls.Parts)).Info("backup has been successfully uploaded")
+	s.log().Info("backup has been successfully uploaded", "parts", len(urls.Parts))
 
 	return uploader.uploadedParts, nil
 }
@@ -179,14 +182,11 @@ func newS3FileUploader(file io.ReadCloser) *s3FileUploader {
 	}
 }
 
-// backoff returns a new expoential backoff implementation using a context that
-// will also stop the backoff if it is canceled.
-func (fu *s3FileUploader) backoff(ctx context.Context) backoff.BackOffContext {
+// backoff returns a new exponential backoff configuration.
+func (fu *s3FileUploader) backoff() *backoff.ExponentialBackOff {
 	b := backoff.NewExponentialBackOff()
 	b.Multiplier = 2
-	b.MaxElapsedTime = time.Minute
-
-	return backoff.WithContext(b, ctx)
+	return b
 }
 
 // uploadPart attempts to upload a given S3 file part to the S3 system. If a
@@ -195,63 +195,81 @@ func (fu *s3FileUploader) backoff(ctx context.Context) backoff.BackOffContext {
 //
 // Once uploaded the ETag is returned to the caller.
 func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int64) (string, error) {
-	r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, nil)
-	if err != nil {
-		return "", errors.Wrap(err, "backup: could not create request for S3")
+	// If the underlying reader is seekable (e.g. *os.File), record the starting
+	// offset so retries rewind cleanly without buffering the part in memory.
+	// Otherwise read the part once into memory so retries resend the full body.
+	var (
+		seeker   io.ReadSeeker
+		startPos int64
+		buffered []byte
+	)
+	if rs, ok := fu.ReadCloser.(io.ReadSeeker); ok {
+		pos, err := rs.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return "", fmt.Errorf("backup: failed to determine S3 part offset: %w", err)
+		}
+		seeker = rs
+		startPos = pos
+	} else {
+		var err error
+		buffered, err = io.ReadAll(io.LimitReader(fu.ReadCloser, size))
+		if err != nil {
+			return "", fmt.Errorf("backup: failed to read S3 part: %w", err)
+		}
+		size = int64(len(buffered))
 	}
 
-	r.ContentLength = size
-	r.Header.Add("Content-Length", strconv.Itoa(int(size)))
-	r.Header.Add("Content-Type", "application/x-gzip")
+	etag, err := backoff.Retry(ctx, func() (string, error) {
+		var body io.ReadCloser
+		if seeker != nil {
+			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
+				return "", backoff.Permanent(fmt.Errorf("backup: failed to rewind S3 part: %w", err))
+			}
+			body = io.NopCloser(io.LimitReader(seeker, size))
+		} else {
+			body = io.NopCloser(bytes.NewReader(buffered))
+		}
 
-	// Limit the reader to the size of the part.
-	r.Body = Reader{Reader: io.LimitReader(fu.ReadCloser, size)}
+		r, err := http.NewRequestWithContext(ctx, http.MethodPut, part, body)
+		if err != nil {
+			return "", backoff.Permanent(fmt.Errorf("backup: could not create request for S3: %w", err))
+		}
+		r.ContentLength = size
+		r.Header.Add("Content-Length", strconv.FormatInt(size, 10))
+		r.Header.Add("Content-Type", "application/x-gzip")
 
-	var etag string
-	err = backoff.Retry(func() error {
 		res, err := fu.client.Do(r)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				return backoff.Permanent(err)
+				return "", backoff.Permanent(err)
 			}
 			// Don't use a permanent error here, if there is a temporary resolution error with
 			// the URL due to DNS issues we want to keep re-trying.
-			return errors.Wrap(err, "backup: S3 HTTP request failed")
+			return "", fmt.Errorf("backup: S3 HTTP request failed: %w", err)
 		}
 		_ = res.Body.Close()
 
 		if res.StatusCode != http.StatusOK {
-			err := errors.New(fmt.Sprintf("backup: failed to put S3 object: [HTTP/%d] %s", res.StatusCode, res.Status))
+			err := fmt.Errorf("backup: failed to put S3 object: [HTTP/%d] %s", res.StatusCode, res.Status)
 			// Only attempt a backoff retry if this error is because of a 5xx error from
 			// the S3 endpoint. Any 4xx error should be treated as an error that a retry
 			// would not fix.
 			if res.StatusCode >= http.StatusInternalServerError {
-				return err
+				return "", err
 			}
-			return backoff.Permanent(err)
+			return "", backoff.Permanent(err)
 		}
 
 		// Get the ETag from the uploaded part, this should be sent with the
 		// CompleteMultipartUpload request.
-		etag = res.Header.Get("ETag")
-
-		return nil
-	}, fu.backoff(ctx))
+		return res.Header.Get("ETag"), nil
+	}, backoff.WithBackOff(fu.backoff()), backoff.WithMaxElapsedTime(time.Minute))
 	if err != nil {
-		if v, ok := err.(*backoff.PermanentError); ok {
-			return "", v.Unwrap()
+		var permanent *backoff.PermanentError
+		if errors.As(err, &permanent) {
+			return "", permanent.Unwrap()
 		}
 		return "", err
 	}
 	return etag, nil
-}
-
-// Reader provides a wrapper around an existing io.Reader
-// but implements io.Closer in order to satisfy an io.ReadCloser.
-type Reader struct {
-	io.Reader
-}
-
-func (Reader) Close() error {
-	return nil
 }

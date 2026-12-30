@@ -2,14 +2,16 @@ package docker
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"errors"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/pterodactyl/wings/environment"
 	"github.com/pterodactyl/wings/remote"
@@ -25,9 +27,9 @@ import (
 // is running does not result in the server becoming un-bootable.
 func (e *Environment) OnBeforeStart(ctx context.Context) error {
 	// Always destroy and re-create the server container to ensure that synced data from the Panel is used.
-	if err := e.client.ContainerRemove(ctx, e.Id, container.RemoveOptions{RemoveVolumes: true}); err != nil {
-		if !client.IsErrNotFound(err) {
-			return errors.WrapIf(err, "environment/docker: failed to remove container during pre-boot")
+	if _, err := e.client.ContainerRemove(ctx, e.Id, client.ContainerRemoveOptions{RemoveVolumes: true}); err != nil {
+		if !cerrdefs.IsNotFound(err) {
+			return fmt.Errorf("environment/docker: failed to remove container during pre-boot: %w", err)
 		}
 	}
 
@@ -70,13 +72,14 @@ func (e *Environment) Start(ctx context.Context) error {
 		// a nil-pointer when checking c.State below.
 		//
 		// @see https://github.com/pterodactyl/panel/issues/2000
-		if !client.IsErrNotFound(err) {
-			return errors.WrapIf(err, "environment/docker: failed to inspect container")
+		if !cerrdefs.IsNotFound(err) {
+			return fmt.Errorf("environment/docker: failed to inspect container: %w", err)
 		}
 	} else {
 		// If the server is running update our internal state and continue on with the attach.
-		if c.State.Running {
+		if c.State != nil && c.State.Running {
 			e.SetState(environment.ProcessRunningState)
+			e.applyCpuBurst(ctx)
 
 			return e.Attach(ctx)
 		}
@@ -86,7 +89,7 @@ func (e *Environment) Start(ctx context.Context) error {
 		// to truncate them.
 		if _, err := os.Stat(c.LogPath); err == nil {
 			if err := os.Truncate(c.LogPath, 0); err != nil {
-				return errors.Wrap(err, "environment/docker: failed to truncate instance logs")
+				return fmt.Errorf("environment/docker: failed to truncate instance logs: %w", err)
 			}
 		}
 	}
@@ -101,7 +104,7 @@ func (e *Environment) Start(ctx context.Context) error {
 	// exists on the system, and rebuild the container if that is required for server booting to
 	// occur.
 	if err := e.OnBeforeStart(ctx); err != nil {
-		return errors.WrapIf(err, "environment/docker: failed to run pre-boot process")
+		return fmt.Errorf("environment/docker: failed to run pre-boot process: %w", err)
 	}
 
 	// If we cannot start & attach to the container in 30 seconds something has gone
@@ -117,12 +120,15 @@ func (e *Environment) Start(ctx context.Context) error {
 	// By explicitly attaching to the instance before we start it, we can immediately
 	// react to errors/output stopping/etc. when starting.
 	if err := e.Attach(actx); err != nil {
-		return errors.WrapIf(err, "environment/docker: failed to attach to container")
+		return fmt.Errorf("environment/docker: failed to attach to container: %w", err)
 	}
 
-	if err := e.client.ContainerStart(actx, e.Id, container.StartOptions{}); err != nil {
-		return errors.WrapIf(err, "environment/docker: failed to start container")
+	if _, err := e.client.ContainerStart(actx, e.Id, client.ContainerStartOptions{}); err != nil {
+		e.closeStream()
+		return fmt.Errorf("environment/docker: failed to start container: %w", err)
 	}
+
+	e.applyCpuBurst(actx)
 
 	// No errors, good to continue through.
 	sawError = false
@@ -149,7 +155,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 
 	// Handle signal based actions
 	if s.Type == remote.ProcessStopSignal {
-		log.WithField("signal_value", s.Value).Debug("stopping server using signal")
+		slog.Debug("stopping server using signal", "signal_value", s.Value)
 
 		// Handle some common signals - Default to SIGKILL
 		signal := "SIGKILL"
@@ -163,7 +169,7 @@ func (e *Environment) Stop(ctx context.Context) error {
 		case "SIGKILL":
 			signal = "SIGKILL"
 		default:
-			log.Info("Unrecognised signal requested, defaulting to SIGKILL")
+			slog.Info("Unrecognised signal requested, defaulting to SIGKILL")
 		}
 
 		return e.SignalContainer(ctx, signal)
@@ -174,11 +180,11 @@ func (e *Environment) Stop(ctx context.Context) error {
 	// Only attempt to send the stop command to the instance if we are actually attached to
 	// the instance. If we are not for some reason, just send the container stop event.
 	if e.IsAttached() && s.Type == remote.ProcessStopCommand {
-		return e.SendCommand(s.Value)
+		return e.sendCommandContext(ctx, s.Value)
 	}
 
 	if s.Type == "" {
-		log.WithField("container_id", e.Id).Warn("no stop configuration detected for environment, using native docker stop")
+		slog.Warn("no stop configuration detected for environment, using native docker stop", "container_id", e.Id)
 	}
 
 	// Fallback to a native docker stop. As we aren't passing a signal to ContainerStop docker will
@@ -189,15 +195,15 @@ func (e *Environment) Stop(ctx context.Context) error {
 	// rather than forcefully terminating it.  Value is in seconds, but -1 is
 	// treated as indefinitely.
 	timeout := -1
-	if err := e.client.ContainerStop(ctx, e.Id, container.StopOptions{Timeout: &timeout}); err != nil {
+	if _, err := e.client.ContainerStop(ctx, e.Id, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
 		// If the container does not exist just mark the process as stopped and return without
 		// an error.
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			e.SetStream(nil)
 			e.SetState(environment.ProcessOfflineState)
 			return nil
 		}
-		return errors.Wrap(err, "environment/docker: cannot stop container")
+		return fmt.Errorf("environment/docker: cannot stop container: %w", err)
 	}
 
 	return nil
@@ -212,40 +218,44 @@ func (e *Environment) Stop(ctx context.Context) error {
 // through since we don't want to prevent termination of the server instance
 // just because the context.WithTimeout() has expired.
 func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, terminate bool) error {
-	tctx, cancel := context.WithTimeout(context.Background(), duration)
+	tctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 
-	// If the parent context is canceled, abort the timed context for termination.
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-tctx.Done():
-			// When the timed context is canceled, terminate this routine since we no longer
-			// need to worry about the parent routine being canceled.
-			break
-		}
-	}()
-
 	doTermination := func(s string) error {
-		e.log().WithField("step", s).WithField("duration", duration).Warn("container stop did not complete in time, terminating process...")
+		e.log().Warn("container stop did not complete in time, terminating process...", "step", s, "duration", duration)
 		return e.Terminate(ctx, "SIGKILL")
 	}
 
 	// We pass through the timed context for this stop action so that if one of the
 	// internal docker calls fails to ever finish before we've exhausted the time limit
-	// the resources get cleaned up, and the exection is stopped.
-	if err := e.Stop(tctx); err != nil {
-		if terminate && errors.Is(err, context.DeadlineExceeded) {
-			return doTermination("stop")
+	// the resources get cleaned up, and the exection is stopped. If the process could
+	// not be asked to stop for any reason, fall back to terminating it when allowed.
+	stopErr := make(chan error, 1)
+	go func() {
+		stopErr <- e.Stop(tctx)
+	}()
+	select {
+	case err := <-stopErr:
+		if err != nil {
+			if terminate {
+				e.log().Warn("failed to stop container", "error", err)
+				return doTermination("stop")
+			}
+			return err
 		}
-		return err
+	case <-tctx.Done():
+		if terminate {
+			return doTermination("stop-timeout")
+		}
+		return tctx.Err()
 	}
 
 	// Block the return of this function until the container as been marked as no
 	// longer running. If this wait does not end by the time seconds have passed,
 	// attempt to terminate the container, or return an error.
-	ok, errChan := e.client.ContainerWait(tctx, e.Id, container.WaitConditionNotRunning)
+	wait := e.client.ContainerWait(tctx, e.Id, client.ContainerWaitOptions{
+		Condition: container.WaitConditionNotRunning,
+	})
 	select {
 	case <-ctx.Done():
 		if err := ctx.Err(); err != nil {
@@ -254,20 +264,20 @@ func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, t
 			}
 			return err
 		}
-	case err := <-errChan:
+	case err := <-wait.Error:
 		// If the error stems from the container not existing there is no point in wasting
 		// CPU time to then try and terminate it.
-		if err == nil || client.IsErrNotFound(err) {
+		if err == nil || cerrdefs.IsNotFound(err) {
 			return nil
 		}
 		if terminate {
 			if !errors.Is(err, context.DeadlineExceeded) {
-				e.log().WithField("error", err).Warn("error while waiting for container stop; terminating process")
+				e.log().Warn("error while waiting for container stop; terminating process", "error", err)
 			}
 			return doTermination("wait")
 		}
-		return errors.WrapIf(err, "environment/docker: error waiting on container to enter \"not-running\" state")
-	case <-ok:
+		return fmt.Errorf("environment/docker: error waiting on container to enter \"not-running\" state: %w", err)
+	case <-wait.Result:
 	}
 
 	return nil
@@ -279,13 +289,13 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 	if err != nil {
 		// Treat missing containers as an okay error state, means it is obviously
 		// already terminated at this point.
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
-		return errors.WithStack(err)
+		return err
 	}
 
-	if !c.State.Running {
+	if c.State == nil || !c.State.Running {
 		// If the container is not running, but we're not already in a stopped state go ahead
 		// and update things to indicate we should be completely stopped now. Set to stopping
 		// first so crash detection is not triggered.
@@ -299,8 +309,8 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 
 	// We set it to stopping than offline to prevent crash detection from being triggered.
 	e.SetState(environment.ProcessStoppingState)
-	if err := e.client.ContainerKill(ctx, e.Id, signal); err != nil && !client.IsErrNotFound(err) {
-		return errors.WithStack(err)
+	if _, err := e.client.ContainerKill(ctx, e.Id, client.ContainerKillOptions{Signal: signal}); err != nil && !cerrdefs.IsNotFound(err) {
+		return err
 	}
 
 	return nil
@@ -311,7 +321,7 @@ func (e *Environment) SignalContainer(ctx context.Context, signal string) error 
 func (e *Environment) Terminate(ctx context.Context, signal string) error {
 	// Send the signal to the container to kill it
 	if err := e.SignalContainer(ctx, signal); err != nil {
-		return errors.WithStack(err)
+		return err
 	}
 
 	// We expect Terminate to instantly kill the container

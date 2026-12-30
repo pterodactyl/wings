@@ -2,7 +2,8 @@ package router
 
 import (
 	"context"
-	stderrors "errors"
+	"errors"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -10,23 +11,19 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
 	"github.com/pterodactyl/wings/config"
+	wnet "github.com/pterodactyl/wings/internal/network"
 	"github.com/pterodactyl/wings/router/middleware"
 	"github.com/pterodactyl/wings/server"
 	"github.com/pterodactyl/wings/server/backup"
+	"github.com/pterodactyl/wings/server/filesystem"
 )
-
-var blockedBackupRestorePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-}
 
 type backupDownloadError string
 
@@ -53,6 +50,11 @@ func postServerBackup(c *gin.Context) {
 		return
 	}
 
+	if err := filesystem.ValidateIgnore(data.Ignore); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	var adapter backup.BackupInterface
 	switch data.Adapter {
 	case backup.LocalBackupAdapter:
@@ -71,9 +73,9 @@ func postServerBackup(c *gin.Context) {
 		"request_id": c.GetString("request_id"),
 	})
 
-	go func(b backup.BackupInterface, s *server.Server, logger *log.Entry) {
+	go func(b backup.BackupInterface, s *server.Server, logger *slog.Logger) {
 		if err := s.Backup(b); err != nil {
-			logger.WithField("error", errors.WithStackIf(err)).Error("router: failed to generate server backup")
+			logger.Error("router: failed to generate server backup", "error", err)
 		}
 	}(adapter, s, logger)
 
@@ -87,8 +89,6 @@ func postServerBackup(c *gin.Context) {
 //
 // This endpoint will block until the backup is fully restored allowing for a
 // spinner to be displayed in the Panel UI effectively.
-//
-// TODO: stop the server if it is running
 func postServerRestoreBackup(c *gin.Context) {
 	s := middleware.ExtractServer(c)
 	client := middleware.ExtractApiClient(c)
@@ -119,7 +119,12 @@ func postServerRestoreBackup(c *gin.Context) {
 		}
 	}
 
-	s.SetRestoring(true)
+	if !s.StartRestoring() {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": "A backup restore, installation, or transfer is already in progress for this server.",
+		})
+		return
+	}
 	hasError := true
 	defer func() {
 		if !hasError {
@@ -130,26 +135,20 @@ func postServerRestoreBackup(c *gin.Context) {
 	}()
 
 	logger.Info("processing server backup restore request")
-	if data.TruncateDirectory {
-		logger.Info("received \"truncate_directory\" flag in request: deleting server files")
-		if err := s.Filesystem().TruncateRootDirectory(); err != nil {
-			middleware.CaptureAndAbort(c, err)
-			return
-		}
-	}
 
-	// Now that we've cleaned up the data directory if necessary, grab the backup file
-	// and attempt to restore it into the server directory.
+	// Find the backup before changing anything, so that a restore that cannot
+	// happen leaves the server's files as they are. If the truncate_directory flag
+	// is set, the files are deleted once the server has stopped.
 	if data.Adapter == backup.LocalBackupAdapter {
 		b, _, err := backup.LocateLocal(client, backupUuid)
 		if err != nil {
 			middleware.CaptureAndAbort(c, err)
 			return
 		}
-		go func(s *server.Server, b backup.BackupInterface, logger *log.Entry) {
+		go func(s *server.Server, b backup.BackupInterface, logger *slog.Logger) {
 			logger.Info("starting restoration process for server backup using local driver")
-			if err := s.RestoreBackup(b, nil); err != nil {
-				logger.WithField("error", err).Error("failed to restore local backup to server")
+			if err := s.RestoreBackup(b, nil, data.TruncateDirectory); err != nil {
+				logger.Error("failed to restore local backup to server", "error", err)
 			}
 			s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from local backup.")
 			s.Events().Publish(server.BackupRestoreCompletedEvent, "")
@@ -179,7 +178,7 @@ func postServerRestoreBackup(c *gin.Context) {
 	res, err := httpClient.Do(req)
 	if err != nil {
 		var downloadErr backupDownloadError
-		if stderrors.As(err, &downloadErr) {
+		if errors.As(err, &downloadErr) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": downloadErr.Error()})
 			return
 		}
@@ -200,10 +199,10 @@ func postServerRestoreBackup(c *gin.Context) {
 		return
 	}
 
-	go func(s *server.Server, uuid string, logger *log.Entry) {
+	go func(s *server.Server, uuid string, logger *slog.Logger) {
 		logger.Info("starting restoration process for server backup using S3 driver")
-		if err := s.RestoreBackup(backup.NewS3(client, uuid, ""), res.Body); err != nil {
-			logger.WithField("error", errors.WithStack(err)).Error("failed to restore remote S3 backup to server")
+		if err := s.RestoreBackup(backup.NewS3(client, uuid, ""), res.Body, data.TruncateDirectory); err != nil {
+			logger.Error("failed to restore remote S3 backup to server", "error", err)
 		}
 		s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from S3 backup.")
 		s.Events().Publish(server.BackupRestoreCompletedEvent, "")
@@ -269,7 +268,7 @@ func validateBackupDownloadUrl(raw string) error {
 	return nil
 }
 
-func backupRestoreHttpClient() http.Client {
+var sharedBackupRestoreTransport = sync.OnceValue(func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 30 * time.Second
@@ -304,8 +303,12 @@ func backupRestoreHttpClient() http.Client {
 		}
 		return nil, lastErr
 	}
+	return transport
+})
+
+func backupRestoreHttpClient() http.Client {
 	return http.Client{
-		Transport: transport,
+		Transport: sharedBackupRestoreTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return backupDownloadError("The provided backup link redirects too many times.")
@@ -321,39 +324,14 @@ func isBlockedBackupRestoreIP(host string, ip net.IP) bool {
 		return true
 	}
 	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || isExplicitlyBlockedBackupRestoreIP(addr) {
+	if wnet.IsInternal(addr) {
 		return !isAllowedBackupRestoreDestination(host, addr)
 	}
 	return false
 }
 
-func isExplicitlyBlockedBackupRestoreIP(addr netip.Addr) bool {
-	for _, prefix := range blockedBackupRestorePrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
 func isAllowedBackupRestoreDestination(host string, addr netip.Addr) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	for _, entry := range config.Get().System.Backups.RestoreHostAllowlist {
-		entry = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry)), ".")
-		if entry == "" {
-			continue
-		}
-		if entry == host {
-			return true
-		}
-		if allowedAddr, err := netip.ParseAddr(entry); err == nil && allowedAddr.Unmap() == addr {
-			return true
-		}
-		if prefix, err := netip.ParsePrefix(entry); err == nil && prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return wnet.IsAllowed(config.Get().System.Backups.RestoreHostAllowlist, host, addr)
 }
 
 func isSupportedBackupRestoreContentType(value string) bool {

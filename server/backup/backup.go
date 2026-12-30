@@ -2,16 +2,16 @@ package backup
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // see Checksum
 	"encoding/hex"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"strings"
 
-	"emperror.dev/errors"
-	"github.com/apex/log"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/mholt/archives"
 	"golang.org/x/sync/errgroup"
@@ -102,12 +102,8 @@ func (b *Backup) normalizedIdentifier() (string, error) {
 }
 
 func (b *Backup) validateIdentifier() error {
-	identifier, err := b.normalizedIdentifier()
-	if err != nil {
-		return err
-	}
-	b.Uuid = identifier
-	return nil
+	_, err := b.normalizedIdentifier()
+	return err
 }
 
 // Path returns the path for this specific backup.
@@ -132,12 +128,12 @@ func (b *Backup) Size() (int64, error) {
 	return st.Size(), nil
 }
 
-// Checksum returns the SHA256 checksum of a backup.
+// Checksum returns the SHA1 checksum of a backup.
 func (b *Backup) Checksum() ([]byte, error) {
 	if err := b.validateIdentifier(); err != nil {
 		return nil, err
 	}
-	h := sha1.New()
+	h := sha1.New() //nolint:gosec // integrity checksum; the Panel expects checksum_type "sha1"
 
 	f, err := os.Open(b.Path())
 	if err != nil {
@@ -157,7 +153,7 @@ func (b *Backup) Checksum() ([]byte, error) {
 // the disk to the caller.
 func (b *Backup) Details(ctx context.Context, parts []remote.BackupPart) (*ArchiveDetails, error) {
 	ad := ArchiveDetails{ChecksumType: "sha1", Parts: parts}
-	g, ctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 
 	g.Go(func() error {
 		resp, err := b.Checksum()
@@ -178,7 +174,7 @@ func (b *Backup) Details(ctx context.Context, parts []remote.BackupPart) (*Archi
 	})
 
 	if err := g.Wait(); err != nil {
-		return nil, errors.WithStackDepth(err, 1)
+		return nil, err
 	}
 	return &ad, nil
 }
@@ -189,10 +185,10 @@ func (b *Backup) Ignored() string {
 
 // Returns a logger instance for this backup with the additional context fields
 // assigned to the output.
-func (b *Backup) log() *log.Entry {
-	l := log.WithField("backup", b.Identifier()).WithField("adapter", b.adapter)
+func (b *Backup) log() *slog.Logger {
+	l := slog.With("backup", b.Identifier(), "adapter", b.adapter)
 	for k, v := range b.logContext {
-		l = l.WithField(k, v)
+		l = l.With(k, v)
 	}
 	return l
 }

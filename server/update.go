@@ -21,7 +21,7 @@ import (
 func (s *Server) SyncWithEnvironment() {
 	s.Log().Debug("syncing server settings with environment")
 
-	cfg := s.Config()
+	cfg := s.cfg.snapshot()
 
 	// Update the environment settings using the new information from this server.
 	s.Environment.Config().SetSettings(environment.Settings{
@@ -36,7 +36,9 @@ func (s *Server) SyncWithEnvironment() {
 	if e, ok := s.Environment.(*docker.Environment); ok {
 		s.Log().Debug("syncing stop configuration with configured docker environment")
 		e.SetImage(cfg.Container.Image)
-		e.SetStopConfiguration(s.ProcessConfiguration().Stop)
+		if pc := s.ProcessConfiguration(); pc != nil {
+			e.SetStopConfiguration(pc.Stop)
+		}
 	}
 
 	// If build limits are changed, environment variables also change. Plus, any modifications to
@@ -52,7 +54,7 @@ func (s *Server) SyncWithEnvironment() {
 		if err := s.Environment.InSituUpdate(); err != nil {
 			// This is not a failure, the process is still running fine and will fix itself on the
 			// next boot, or fail out entirely in a more logical position.
-			s.Log().WithField("error", err).Warn("failed to perform on-the-fly update of the server environment")
+			s.Log().Warn("failed to perform on-the-fly update of the server environment", "error", err)
 		}
 	} else {
 		// Checks if the server is now in a suspended state. If so and a server process is currently running it
@@ -62,7 +64,7 @@ func (s *Server) SyncWithEnvironment() {
 
 			go func(s *Server) {
 				if err := s.Environment.WaitForStop(s.Context(), time.Minute, true); err != nil {
-					s.Log().WithField("error", err).Warn("failed to terminate server environment after suspension")
+					s.Log().Warn("failed to terminate server environment after suspension", "error", err)
 				}
 			}(s)
 		}

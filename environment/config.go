@@ -1,6 +1,8 @@
 package environment
 
 import (
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -74,7 +76,7 @@ func (c *Configuration) Labels() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	return c.settings.Labels
+	return maps.Clone(c.settings.Labels)
 }
 
 // Returns the environment variables associated with this instance.
@@ -82,5 +84,5 @@ func (c *Configuration) EnvironmentVariables() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	return c.environmentVariables
+	return slices.Clone(c.environmentVariables)
 }

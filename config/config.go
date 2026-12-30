@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/user"
@@ -13,17 +14,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"text/template"
 	"time"
 
-	"emperror.dev/errors"
+	"errors"
 	"github.com/acobaugh/osrelease"
-	"github.com/apex/log"
 	"github.com/creasty/defaults"
-	"github.com/gbrlsnchs/jwt/v3"
-	"golang.org/x/sys/unix"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/pterodactyl/wings/system"
 )
@@ -36,24 +33,12 @@ const DefaultLocation = "/etc/pterodactyl/config.yml"
 // @see https://blog.cloudflare.com/exposing-go-on-the-internet
 var DefaultTLSConfig = &tls.Config{
 	NextProtos: []string{"h2", "http/1.1"},
-	CipherSuites: []uint16{
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-	},
-	PreferServerCipherSuites: true,
-	MinVersion:               tls.VersionTLS12,
-	MaxVersion:               tls.VersionTLS13,
-	CurvePreferences:         []tls.CurveID{tls.X25519, tls.CurveP256},
+	MinVersion: tls.VersionTLS12,
 }
 
 var (
 	mu            sync.RWMutex
 	_config       *Configuration
-	_jwtAlgo      *jwt.HMACSHA
 	_debugViaFlag bool
 )
 
@@ -69,6 +54,14 @@ type SftpConfiguration struct {
 	Port int `default:"2022" json:"bind_port" yaml:"bind_port"`
 	// If set to true, no write actions will be allowed on the SFTP server.
 	ReadOnly bool `default:"false" yaml:"read_only"`
+	// The maximum number of connections a single user may have open at once, or
+	// zero to use the default of 32.
+	MaxConnectionsPerUser int `json:"-" yaml:"max_connections_per_user"`
+	// The maximum number of connections from a single IP address, or IPv6 /64
+	// network, that may be authenticating at once, or zero to use the default of
+	// 16. Raise this if clients connect through a proxy, since they then all
+	// appear to come from the address of the proxy.
+	MaxAuthenticatingConnectionsPerIP int `json:"-" yaml:"max_authenticating_connections_per_ip"`
 }
 
 // ApiConfiguration defines the configuration for the internal API that is
@@ -91,6 +84,11 @@ type ApiConfiguration struct {
 	// is enabled on this instance. If set to "true" remote downloads will not be possible for
 	// servers.
 	DisableRemoteDownload bool `json:"-" yaml:"disable_remote_download"`
+
+	// RemoteDownloadAllowlist allows remote downloads of files into server directories to
+	// connect to otherwise blocked private/internal destinations. Entries may be hostnames,
+	// IP addresses, or CIDR ranges.
+	RemoteDownloadAllowlist []string `json:"-" yaml:"remote_download_allowlist"`
 
 	// The maximum size for files uploaded through the Panel in MB.
 	UploadLimit int64 `default:"100" json:"upload_limit" yaml:"upload_limit"`
@@ -369,7 +367,7 @@ type Configuration struct {
 	// additional origins.
 	AllowedOrigins []string `json:"allowed_origins" yaml:"allowed_origins"`
 
-	// AllowCORSPrivateNetwork sets the `Access-Control-Request-Private-Network` header which
+	// AllowCORSPrivateNetwork sets the `Access-Control-Allow-Private-Network` header which
 	// allows client browsers to make requests to internal IP addresses over HTTP.  This setting
 	// is only required by users running Wings without SSL certificates and using internal IP
 	// addresses in order to connect. Most users should NOT enable this setting.
@@ -377,6 +375,65 @@ type Configuration struct {
 
 	// IgnorePanelConfigUpdates causes confiuration updates that are sent by the panel to be ignored.
 	IgnorePanelConfigUpdates bool `json:"ignore_panel_config_updates" yaml:"ignore_panel_config_updates"`
+}
+
+// PanelConfiguration contains the only configuration values the Panel is allowed
+// to set on a node. Everything else in the configuration controls how Wings itself
+// runs on the host and must only be changed by the node operator.
+type PanelConfiguration struct {
+	Debug   bool   `json:"debug"`
+	Uuid    string `json:"uuid"`
+	TokenId string `json:"token_id"`
+	Token   string `json:"token"`
+	Api     struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+		Ssl  struct {
+			Enabled         bool   `json:"enabled"`
+			CertificateFile string `json:"cert"`
+			KeyFile         string `json:"key"`
+		} `json:"ssl"`
+		UploadLimit int64 `json:"upload_limit"`
+	} `json:"api"`
+	System struct {
+		Sftp struct {
+			Port int `json:"bind_port"`
+		} `json:"sftp"`
+	} `json:"system"`
+}
+
+// PanelConfiguration returns the values in the configuration that the Panel is
+// allowed to set.
+func (c *Configuration) PanelConfiguration() PanelConfiguration {
+	var p PanelConfiguration
+	p.Debug = c.Debug
+	p.Uuid = c.Uuid
+	p.TokenId = c.AuthenticationTokenId
+	p.Token = c.AuthenticationToken
+	p.Api.Host = c.Api.Host
+	p.Api.Port = c.Api.Port
+	p.Api.Ssl.Enabled = c.Api.Ssl.Enabled
+	p.Api.Ssl.CertificateFile = c.Api.Ssl.CertificateFile
+	p.Api.Ssl.KeyFile = c.Api.Ssl.KeyFile
+	p.Api.UploadLimit = c.Api.UploadLimit
+	p.System.Sftp.Port = c.System.Sftp.Port
+	return p
+}
+
+// ApplyPanelConfiguration sets the values in the configuration that the Panel is
+// allowed to set.
+func (c *Configuration) ApplyPanelConfiguration(p PanelConfiguration) {
+	c.Debug = p.Debug
+	c.Uuid = p.Uuid
+	c.AuthenticationTokenId = p.TokenId
+	c.AuthenticationToken = p.Token
+	c.Api.Host = p.Api.Host
+	c.Api.Port = p.Api.Port
+	c.Api.Ssl.Enabled = p.Api.Ssl.Enabled
+	c.Api.Ssl.CertificateFile = p.Api.Ssl.CertificateFile
+	c.Api.Ssl.KeyFile = p.Api.Ssl.KeyFile
+	c.Api.UploadLimit = p.Api.UploadLimit
+	c.System.Sftp.Port = p.System.Sftp.Port
 }
 
 // NewAtPath creates a new struct and set the path where it should be stored.
@@ -400,15 +457,49 @@ func NewAtPath(path string) (*Configuration, error) {
 func Set(c *Configuration) {
 	mu.Lock()
 	defer mu.Unlock()
-	token := c.Token.Token
-	if token == "" {
+	if c.Token.Token == "" {
 		c.Token.Token = c.AuthenticationToken
-		token = c.Token.Token
-	}
-	if _config == nil || _config.Token.Token != token {
-		_jwtAlgo = jwt.NewHS256([]byte(token))
 	}
 	_config = c
+}
+
+// ResolveToken populates the derived Token field, preferring values pinned
+// through the environment over those in the configuration itself.
+//
+// Set remote when the values came from the Panel. Local values may use
+// "file://" or "$VAR" indirection; expanding one sent over the network would
+// leak files and environment variables back out through the token we attach to
+// every request. Environment overrides must already match remote values so a
+// configuration update cannot leave Wings and the Panel using different keys.
+func (c *Configuration) ResolveToken(remote bool) error {
+	resolve := func(name, env, local string) (string, error) {
+		if remote && (strings.Contains(local, "$") || strings.HasPrefix(local, "file://")) {
+			return "", fmt.Errorf("config: remote %s cannot use token indirection", name)
+		}
+		if env != "" {
+			value, err := Expand(env)
+			if err != nil {
+				return "", err
+			}
+			if remote && value != local {
+				return "", fmt.Errorf("config: remote %s does not match environment override", name)
+			}
+			return value, nil
+		}
+		if remote {
+			return local, nil
+		}
+		return Expand(local)
+	}
+
+	var err error
+	if c.Token.ID, err = resolve("token ID", os.Getenv("WINGS_TOKEN_ID"), c.AuthenticationTokenId); err != nil {
+		return err
+	}
+	if c.Token.Token, err = resolve("token", os.Getenv("WINGS_TOKEN"), c.AuthenticationToken); err != nil {
+		return err
+	}
+	return nil
 }
 
 // SetDebugViaFlag tracks if the application is running in debug mode because of
@@ -447,11 +538,15 @@ func Update(callback func(c *Configuration)) {
 	callback(_config)
 }
 
-// GetJwtAlgorithm returns the in-memory JWT algorithm.
-func GetJwtAlgorithm() *jwt.HMACSHA {
+// GetJwtSecret returns the HMAC signing key derived from the node's
+// authentication token.
+func GetJwtSecret() []byte {
 	mu.RLock()
 	defer mu.RUnlock()
-	return _jwtAlgo
+	if _config == nil {
+		return nil
+	}
+	return []byte(_config.Token.Token)
 }
 
 // WriteToDisk writes the configuration to the disk. This is a thread safe operation
@@ -503,7 +598,7 @@ func EnsurePterodactylUser() error {
 	}
 
 	if _config.System.User.Rootless.Enabled {
-		log.Info("rootless mode is enabled, skipping user creation...")
+		slog.Info("rootless mode is enabled, skipping user creation...")
 		u, err := user.Current()
 		if err != nil {
 			return err
@@ -514,12 +609,13 @@ func EnsurePterodactylUser() error {
 		return nil
 	}
 
-	log.WithField("username", _config.System.Username).Info("checking for pterodactyl system user")
+	slog.Info("checking for pterodactyl system user", "username", _config.System.Username)
 	u, err := user.Lookup(_config.System.Username)
 	// If an error is returned but it isn't the unknown user error just abort
 	// the process entirely. If we did find a user, return it immediately.
 	if err != nil {
-		if _, ok := err.(user.UnknownUserError); !ok {
+		var unknownErr user.UnknownUserError
+		if !errors.As(err, &unknownErr) {
 			return err
 		}
 	} else {
@@ -535,13 +631,13 @@ func EnsurePterodactylUser() error {
 		command = fmt.Sprintf("adduser -S -D -H -G %[1]s -s /sbin/nologin %[1]s", _config.System.Username)
 		// We have to create the group first on Alpine, so do that here before continuing on
 		// to the user creation process.
-		if _, err := exec.Command("addgroup", "-S", _config.System.Username).Output(); err != nil {
+		if _, err := exec.Command("addgroup", "-S", _config.System.Username).Output(); err != nil { //nolint:gosec // no shell; username comes from the operator's config
 			return err
 		}
 	}
 
 	split := strings.Split(command, " ")
-	if _, err := exec.Command(split[0], split[1:]...).Output(); err != nil {
+	if _, err := exec.Command(split[0], split[1:]...).Output(); err != nil { //nolint:gosec // no shell; username comes from the operator's config
 		return err
 	}
 	u, err = user.Lookup(_config.System.Username)
@@ -566,8 +662,8 @@ container:x:%d:
 nogroup:x:65534:`,
 		_config.System.User.Gid,
 	))
-	if err := os.WriteFile(filepath.Join(passwd.Directory, "group"), v, 0o644); err != nil {
-		return fmt.Errorf("failed to write file to %s/group: %v", passwd.Directory, err)
+	if err := os.WriteFile(filepath.Join(passwd.Directory, "group"), v, 0o644); err != nil { //nolint:gosec // mounted as /etc/group, which containers must be able to read
+		return fmt.Errorf("failed to write file to %s/group: %w", passwd.Directory, err)
 	}
 
 	v = []byte(fmt.Sprintf(
@@ -578,45 +674,38 @@ nobody:x:65534:65534::/var/empty:/bin/sh
 		_config.System.User.Uid,
 		_config.System.User.Gid,
 	))
-	if err := os.WriteFile(filepath.Join(passwd.Directory, "passwd"), v, 0o644); err != nil {
-		return fmt.Errorf("failed to write file to %s/passwd: %v", passwd.Directory, err)
+	if err := os.WriteFile(filepath.Join(passwd.Directory, "passwd"), v, 0o644); err != nil { //nolint:gosec // mounted as /etc/passwd, which containers must be able to read
+		return fmt.Errorf("failed to write file to %s/passwd: %w", passwd.Directory, err)
 	}
 	return nil
+}
+
+// Load reads the configuration from the provided file without resolving its
+// token or storing it in the global singleton.
+func Load(path string) (*Configuration, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // the configuration file chosen by the operator
+	if err != nil {
+		return nil, err
+	}
+	c, err := NewAtPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := yaml.Unmarshal(b, c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // FromFile reads the configuration from the provided file and stores it in the
 // global singleton for this instance.
 func FromFile(path string) error {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	c, err := NewAtPath(path)
+	c, err := Load(path)
 	if err != nil {
 		return err
 	}
 
-	if err := yaml.Unmarshal(b, c); err != nil {
-		return err
-	}
-
-	c.Token = Token{
-		ID:    os.Getenv("WINGS_TOKEN_ID"),
-		Token: os.Getenv("WINGS_TOKEN"),
-	}
-	if c.Token.ID == "" {
-		c.Token.ID = c.AuthenticationTokenId
-	}
-	if c.Token.Token == "" {
-		c.Token.Token = c.AuthenticationToken
-	}
-
-	c.Token.ID, err = Expand(c.Token.ID)
-	if err != nil {
-		return err
-	}
-	c.Token.Token, err = Expand(c.Token.Token)
-	if err != nil {
+	if err := c.ResolveToken(false); err != nil {
 		return err
 	}
 
@@ -632,7 +721,7 @@ func FromFile(path string) error {
 // This function IS NOT thread-safe.
 func ConfigureDirectories() error {
 	root := _config.System.RootDirectory
-	log.WithField("path", root).Debug("ensuring root data directory exists")
+	slog.Debug("ensuring root data directory exists", "path", root)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -646,43 +735,43 @@ func ConfigureDirectories() error {
 	// symlink, and if so resolve to its final real path, and then update the configuration to use
 	// that.
 	if d, err := filepath.EvalSymlinks(_config.System.Data); err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	} else if d != _config.System.Data {
 		_config.System.Data = d
 	}
 
-	log.WithField("path", _config.System.Data).Debug("ensuring server data directory exists")
+	slog.Debug("ensuring server data directory exists", "path", _config.System.Data)
 	if err := os.MkdirAll(_config.System.Data, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.TmpDirectory).Debug("ensuring temporary data directory exists")
+	slog.Debug("ensuring temporary data directory exists", "path", _config.System.TmpDirectory)
 	if err := os.MkdirAll(_config.System.TmpDirectory, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.ArchiveDirectory).Debug("ensuring archive data directory exists")
+	slog.Debug("ensuring archive data directory exists", "path", _config.System.ArchiveDirectory)
 	if err := os.MkdirAll(_config.System.ArchiveDirectory, 0o700); err != nil {
 		return err
 	}
 
-	log.WithField("path", _config.System.BackupDirectory).Debug("ensuring backup data directory exists")
+	slog.Debug("ensuring backup data directory exists", "path", _config.System.BackupDirectory)
 	if err := os.MkdirAll(_config.System.BackupDirectory, 0o700); err != nil {
 		return err
 	}
 
 	if _config.System.Passwd.Enable {
-		log.WithField("path", _config.System.Passwd.Directory).Debug("ensuring passwd directory exists")
-		if err := os.MkdirAll(_config.System.Passwd.Directory, 0o755); err != nil {
+		slog.Debug("ensuring passwd directory exists", "path", _config.System.Passwd.Directory)
+		if err := os.MkdirAll(_config.System.Passwd.Directory, 0o755); err != nil { //nolint:gosec // files in here are mounted into containers
 			return err
 		}
 	}
 
 	if _config.System.MachineID.Enable {
-		log.WithField("path", _config.System.MachineID.Directory).Debug("ensuring machine-id directory exists")
-		if err := os.MkdirAll(_config.System.MachineID.Directory, 0o755); err != nil {
+		slog.Debug("ensuring machine-id directory exists", "path", _config.System.MachineID.Directory)
+		if err := os.MkdirAll(_config.System.MachineID.Directory, 0o755); err != nil { //nolint:gosec // files in here are mounted into containers
 			return err
 		}
 	}
@@ -698,28 +787,24 @@ func ConfigureDirectories() error {
 // This function IS NOT thread-safe.
 func EnableLogRotation() error {
 	if !_config.System.EnableLogRotate {
-		log.Info("skipping log rotate configuration, disabled in wings config file")
+		slog.Info("skipping log rotate configuration, disabled in wings config file")
 		return nil
 	}
 
-	if st, err := os.Stat("/etc/logrotate.d"); err != nil && !os.IsNotExist(err) {
+	if st, err := os.Stat("/etc/logrotate.d"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	} else if (err != nil && os.IsNotExist(err)) || !st.IsDir() {
+	} else if (err != nil && errors.Is(err, os.ErrNotExist)) || !st.IsDir() {
 		return nil
 	}
-	if _, err := os.Stat("/etc/logrotate.d/wings"); err == nil || !os.IsNotExist(err) {
-		return err
-	}
 
-	log.Info("no log rotation configuration found: adding file now")
-	// If we've gotten to this point it means the logrotate directory exists on the system
-	// but there is not a file for wings already. In that case, let us write a new file to
-	// it so files can be rotated easily.
-	f, err := os.Create("/etc/logrotate.d/wings")
+	f, err := os.OpenFile("/etc/logrotate.d/wings", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // standard logrotate config file permissions
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
 		return err
 	}
-	defer f.Close()
+	slog.Info("no log rotation configuration found: adding file now")
 
 	t, err := template.New("logrotate").Parse(`{{.LogDirectory}}/wings.log {
     size 10M
@@ -734,10 +819,18 @@ func EnableLogRotation() error {
     endscript
 }`)
 	if err != nil {
+		_ = f.Close()
 		return err
 	}
 
-	return errors.Wrap(t.Execute(f, _config.System), "config: failed to write logrotate to disk")
+	if err := t.Execute(f, _config.System); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("config: failed to write logrotate to disk: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("config: failed to close logrotate configuration file: %w", err)
+	}
+	return nil
 }
 
 // GetStatesPath returns the location of the JSON file that tracks server states.
@@ -758,8 +851,8 @@ func ConfigureTimezone() error {
 	if _config.System.Timezone == "" {
 		b, err := os.ReadFile("/etc/timezone")
 		if err != nil {
-			if !os.IsNotExist(err) {
-				return errors.WithMessage(err, "config: failed to open timezone file")
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("config: failed to open timezone file: %w", err)
 			}
 
 			_config.System.Timezone = "UTC"
@@ -770,14 +863,14 @@ func ConfigureTimezone() error {
 			// fall through to UTC to get Wings booted at least.
 			out, err := exec.CommandContext(ctx, "timedatectl").Output()
 			if err != nil {
-				log.WithField("error", err).Warn("failed to execute \"timedatectl\" to determine system timezone, falling back to UTC")
+				slog.Warn("failed to execute \"timedatectl\" to determine system timezone, falling back to UTC", "error", err)
 				return nil
 			}
 
 			r := regexp.MustCompile(`Time zone: ([\w/]+)`)
 			matches := r.FindSubmatch(out)
 			if len(matches) != 2 || string(matches[1]) == "" {
-				log.Warn("failed to parse timezone from \"timedatectl\" output, falling back to UTC")
+				slog.Warn("failed to parse timezone from \"timedatectl\" output, falling back to UTC")
 				return nil
 			}
 			_config.System.Timezone = string(matches[1])
@@ -787,9 +880,10 @@ func ConfigureTimezone() error {
 	}
 
 	_config.System.Timezone = regexp.MustCompile(`(?i)[^a-z_/]+`).ReplaceAllString(_config.System.Timezone, "")
-	_, err := time.LoadLocation(_config.System.Timezone)
-
-	return errors.WithMessage(err, fmt.Sprintf("the supplied timezone %s is invalid", _config.System.Timezone))
+	if _, err := time.LoadLocation(_config.System.Timezone); err != nil {
+		return fmt.Errorf("the supplied timezone %s is invalid: %w", _config.System.Timezone, err)
+	}
+	return nil
 }
 
 // Gets the system release name.
@@ -800,39 +894,6 @@ func getSystemName() (string, error) {
 		return "", err
 	}
 	return release["ID"], nil
-}
-
-var (
-	openat2    atomic.Bool
-	openat2Set atomic.Bool
-)
-
-func UseOpenat2() bool {
-	if openat2Set.Load() {
-		return openat2.Load()
-	}
-	defer openat2Set.Store(true)
-
-	c := Get()
-	openatMode := c.System.OpenatMode
-	switch openatMode {
-	case "openat2":
-		openat2.Store(true)
-		return true
-	case "openat":
-		openat2.Store(false)
-		return false
-	default:
-		fd, err := unix.Openat2(unix.AT_FDCWD, "/", &unix.OpenHow{})
-		if err != nil {
-			log.WithError(err).Warn("error occurred while checking for openat2 support, falling back to openat")
-			openat2.Store(false)
-			return false
-		}
-		_ = unix.Close(fd)
-		openat2.Store(true)
-		return true
-	}
 }
 
 // Expand expands an input string by calling [os.ExpandEnv] to expand all
@@ -858,9 +919,9 @@ func Expand(v string) (string, error) {
 	if strings.HasPrefix(v, filePrefix) {
 		p := v[len(filePrefix):]
 
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(p) //nolint:gosec // file:// values come from the operator's config
 		if err != nil {
-			return "", nil
+			return "", err
 		}
 		v = string(bytes.TrimRight(bytes.TrimRight(b, "\r"), "\n"))
 	}

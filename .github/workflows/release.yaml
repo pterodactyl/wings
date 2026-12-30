@@ -11,12 +11,12 @@ jobs:
       contents: write
     steps:
       - name: Code checkout
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.24.11
+          go-version: 1.27.2
 
       - name: Build release binaries
         env:
@@ -45,7 +45,7 @@ jobs:
         run: |
           sed -n "/^## ${{ github.ref_name }}/,/^## /{/^## /b;p}" CHANGELOG.md > ./RELEASE_CHANGELOG
 
-      - uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -54,3 +54,18 @@ jobs:
           body_path: ./RELEASE_CHANGELOG
           files: |
             dist/*
+
+      # Hand the tagged version to pterodactyl/pterodactyl-cdn, which publishes
+      # https://cdn.pterodactyl.io/releases/latest.json. It can't read the
+      # version off the API itself, because the release above is still a draft.
+      # GITHUB_TOKEN deliberately cannot be used here: it has no access to
+      # another repository.
+      - name: Update CDN release manifest
+        if: ${{ !contains(github.ref_name, 'rc') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'alpha') }}
+        env:
+          GH_TOKEN: ${{ secrets.CDN_DISPATCH_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          jq -n --arg version "$VERSION" \
+            '{event_type: "release-tagged", client_payload: {component: "wings", version: $version}}' \
+            | gh api repos/pterodactyl/pterodactyl-cdn/dispatches --input -

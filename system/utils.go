@@ -3,13 +3,14 @@ package system
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
 	"sync"
 
-	"emperror.dev/errors"
+	"errors"
 )
 
 var (
@@ -24,18 +25,13 @@ var maxBufferSize = 64 * 1024
 
 // FirstNotEmpty returns the first string passed in that is not an empty value.
 func FirstNotEmpty(v ...string) string {
-	for _, val := range v {
-		if val != "" {
-			return val
-		}
-	}
-	return ""
+	return cmp.Or(v...)
 }
 
 func MustInt(v string) int {
 	i, err := strconv.Atoi(v)
 	if err != nil {
-		panic(errors.Wrap(err, "system/utils: could not parse int"))
+		panic(fmt.Errorf("system/utils: could not parse int: %w", err))
 	}
 	return i
 }
@@ -70,7 +66,7 @@ func ScanReader(r io.Reader, callback func(line []byte)) error {
 			// in line with that it thinks is the terminal size. Those returns break a lot of output handling,
 			// so we'll just replace them with proper new-lines and then split it later and send each line as
 			// its own event in the response.
-			line = bytes.Replace(line, cr, crr, -1)
+			line = bytes.ReplaceAll(line, cr, crr)
 			ns := buf.Len() + len(line)
 
 			// If the length of the line value and the current value in the buffer will
@@ -90,12 +86,12 @@ func ScanReader(r io.Reader, callback func(line []byte)) error {
 			}
 			// If we encountered an error with something in ReadLine that was not an
 			// EOF just abort the entire process here.
-			if err != nil && err != io.EOF {
+			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
 			// Finish this loop and begin outputting the line if there is no prefix
 			// (the line fit into the default buffer), or if we hit the end of the line.
-			if !isPrefix || err == io.EOF {
+			if !isPrefix || errors.Is(err, io.EOF) {
 				break
 			}
 		}
@@ -113,7 +109,7 @@ func ScanReader(r io.Reader, callback func(line []byte)) error {
 
 		// If the error we got previously that lead to the line being output is
 		// an io.EOF we want to exit the entire looping process.
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 	}
@@ -200,6 +196,17 @@ func (as *AtomicString) Load() string {
 	as.mu.RLock()
 	defer as.mu.RUnlock()
 	return as.v
+}
+
+// CompareAndSwap atomically updates the value to new if it currently equals old.
+func (as *AtomicString) CompareAndSwap(old, new string) bool {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.v != old {
+		return false
+	}
+	as.v = new
+	return true
 }
 
 func (as *AtomicString) UnmarshalJSON(b []byte) error {

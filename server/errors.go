@@ -1,7 +1,7 @@
 package server
 
 import (
-	"emperror.dev/errors"
+	"errors"
 )
 
 var (
@@ -19,19 +19,12 @@ func (e *crashTooFrequent) Error() string {
 }
 
 func IsTooFrequentCrashError(err error) bool {
-	_, ok := err.(*crashTooFrequent)
-
-	return ok
+	var target *crashTooFrequent
+	return errors.As(err, &target)
 }
 
 type serverDoesNotExist struct{}
 
 func (e *serverDoesNotExist) Error() string {
 	return "server does not exist on remote system"
-}
-
-func IsServerDoesNotExistError(err error) bool {
-	_, ok := err.(*serverDoesNotExist)
-
-	return ok
 }
